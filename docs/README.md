@@ -1,0 +1,20 @@
+# Docs index
+
+Background notes written before planning (25/11/26). Nothing here is a plan yet.
+
+| File | Contents |
+|---|---|
+| [`papers.md`](papers.md) | What each paper in `papers/` gives us: Chen (inequality (2.5)), McGown–Sorenson (how they proved α = 0.661), Bagger–Punch (the modified prime sieve, Theorem 1). Exact statements, constants, and points to watch. |
+| [`criterion.md`](criterion.md) | The combined criterion for h(p): Bagger–Punch Theorem 1 applied to Chen's setting, how it compares with (2.5), its monotonicity (what licenses pruning), and what "exact" evaluation means when the bound contains p^α and log p. |
+| [`reference_codebase.md`](reference_codebase.md) | What `../least-primitive-roots-computation` (the Grosswald code, `lpr`) contains, which parts are problem-independent, which are tied to Grosswald / Corollary 4, and what has to change for this problem. |
+| [`landscape.md`](landscape.md) | Rough floating-point numbers (scripts in `scratch/`): which ω need computation at a given α, how large p and the support primes get, and the questions these numbers raise for planning. |
+
+## Vocabulary used throughout
+
+- **h(p)**: the least primitive root modulo p². **g(p)**: the least primitive root modulo p.
+- **Support** of p − 1: the set of distinct primes dividing p − 1, i.e. rad(p − 1). ω = ω(p − 1) is its size. Q = rad(p − 1), and p − 1 = Q·d with rad(d) | Q.
+- **Split** of a support (Bagger–Punch Theorem 1): rad(p − 1) = k · p₁⋯p_{s₁} · l₁⋯l_{s₂}.
+  - **Kernel** k: the small primes (Chen's e; W(k) = 2^{ω(k)}, ρ(k) = φ(k)/k).
+  - **Sieving primes** pᵢ (the medium primes), giving δ = 1 − Σ 1/pᵢ.
+  - **Large primes** lⱼ, giving ε = Σ 1/lⱼ. Theorem 1 needs δρ(k) > ε.
+- **Domination**: S′ dominates S if, both sorted, each prime of S′ is at most the matching prime of S. The **minimal completion** of a DFS prefix is the prefix extended by the next consecutive primes; it dominates every completion.
