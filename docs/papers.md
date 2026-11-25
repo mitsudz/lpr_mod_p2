@@ -40,7 +40,7 @@ Notation: rad(p − 1) = e·p₁⋯p_s, where p₁ ≤ … ≤ p_s are the **s l
 
 ### Points to watch
 
-- McGown–Sorenson quote (2.5) with **5π** in place of 5^{1/2}π. The PDF of Chen clearly has 5^{1/2}π (Theorem 1.3 and (2.5)); 5π is larger, so it is the conservative choice. Which constant we use should be a decision; recheck Chen's proof of Theorem 1.3 before relying on √5.
+- McGown–Sorenson quote (2.5) with **5π** in place of 5^{1/2}π. The PDF of Chen clearly has 5^{1/2}π (Theorem 1.3 and (2.5)); 5π is larger, so it is the conservative choice. **Decided: we use 5π** (see `criterion.md` §1); recheck Chen's proof of Theorem 1.3 before ever relying on √5.
 - Chen's Theorem 1.2 is the s₂ = 0 prime sieve in a slightly weaker form than Bagger–Punch Corollary 8 (see `criterion.md` §2).
 - H must be an integer: the clean statement is h(p) ≤ ⌊p^α⌋, and since p^α is irrational for prime p and rational α < 1, this gives h(p) < p^α. Use |A| = ⌊p^α⌋ ≥ p^α − 1 in a rigorous version.
 

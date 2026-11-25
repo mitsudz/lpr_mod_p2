@@ -1,6 +1,6 @@
 # Landscape: where the work is (rough numbers)
 
-Produced by `scratch/landscape.py` and `scratch/lastprime.py` (25/11/26). **Plain floating point, not rigorous**, using (BP-h) from `criterion.md` with c₂ = √5π, A(p) at p itself, H = p^α, and the minimal support (first ω primes, or first ω − 1 primes plus one large prime). Treat as orders of magnitude for planning only.
+Produced by `scratch/landscape.py` and `scratch/lastprime.py` (25/11/26). **Plain floating point, not rigorous**, using (BP-h) from `criterion.md` with c₂ = √5π (the tables below; rerun with the adopted c₂ = 5π, every value moves by at most 0.02 decades and the gap ranges are unchanged), A(p) at p itself, H = p^α, and the minimal support (first ω primes, or first ω − 1 primes plus one large prime). Treat as orders of magnitude for planning only.
 
 ## 1. Which ω need computation (floor 10¹⁶)
 
@@ -40,11 +40,25 @@ Here large primes do help: putting l in ε cuts the range of the last prime by 2
 ## 3. Consequences for planning
 
 1. **Tests at α ≥ 0.75 need a lower floor.** With the 10¹⁶ floor there is nothing to search at α = 0.75 (and with Paszkiewicz's 10¹² floor neither). The floor must be a parameter; e.g. a floor of 10⁶–10⁸ gives a genuine small search at α = 0.75, and h(p) below such a floor can be checked directly.
-2. **Full-depth support DFS is not feasible for small ω.** For ω = 9–12 the last prime ranges up to 10⁷–10⁹, so the Grosswald approach (list every prime, enumerate every support, loop over d) would visit an enormous number of leaves. Options, not exclusive:
-   - **Cut nodes** (McGown–Sorenson; framework "depth dial"): stop the DFS at a prefix that fixes the small primes, and sieve p in the arithmetic progression p ≡ 1 (mod prefix product) over the node's uncovered interval, checking the remaining support of p − 1 by sieving. Needs an AP sieve that also factors p − 1.
-   - **Treat the tail analytically**: at depth ω − 2 or ω − 1, compute the largest admissible last prime directly from the monotone criterion instead of iterating siblings (the sibling loop already stops at the first prune, but every surviving sibling is still a leaf with its own candidates).
-   - **Unknown primes as large primes**: a node that has fixed all primes below some bound P but not the rest can put the unknown primes (each > P) into ε, with count bounded by log(p)/log(P). This is BP's "cheap unknowns" and is what makes s₂ > 0 useful for the cut nodes.
-3. **Large ω (13–16) looks like Grosswald**: few, small primes, full-depth DFS is plausible there.
+2. **Full-depth support DFS is feasible, but the tree is shallow and very wide.** (An earlier version of this note claimed it was infeasible for ω = 9–12. That was based only on how large the last prime gets, not on counts, and was wrong.) `scratch/dfs_estimate.py` ran the minimal-completion DFS in floating point, with BP best split, c₂ = 5π, floor 10¹⁶ and α = 0.661. It counted π(l_max) leaves per penultimate node and sampled candidates (S-smooth d) per bucket of the last prime:
+
+   | ω | internal nodes | leaves (supports) | candidates p = Qd + 1 | largest support prime |
+   |---|---|---|---|---|
+   | 9 | 295 | 3.9·10⁸ | 4.1·10⁹ | 1.7·10⁹ |
+   | 10 | ≥ 5.8·10⁵ | ≥ 3.3·10⁹ | ≥ 2.1·10¹⁰ | 4.8·10⁸ |
+   | 11 | ≥ 5.8·10⁵ | ≥ 1.2·10⁹ | ≥ 7.5·10⁹ | 8.8·10⁷ |
+   | 12 | ≥ 5.9·10⁵ | ≥ 4.1·10⁸ | ≥ 2.2·10⁹ | 1.4·10⁷ |
+   | 13 | ≥ 6.2·10⁵ | ≥ 1.2·10⁸ | ≥ 5.0·10⁸ | 1.7·10⁶ |
+   | 14 | ≥ 6.5·10⁵ | ≥ 2.6·10⁷ | ≥ 7.7·10⁷ | 1.2·10⁵ |
+   | 15 | 1.5·10⁵ | 1.8·10⁶ | 3.5·10⁶ | 8.2·10³ |
+
+   "≥" marks runs stopped by the 25-minute limit (partial counts, lower bounds). For comparison, the Grosswald ω = 32 run had 6.1·10⁹ supports and 9.0·10⁹ candidates (about 1 h on 24 threads), and ω = 31 had 7.1·10¹² candidates. So the full search looks feasible for every ω here. ω = 10 is probably the largest; a C++ dry run will give exact counts. What this implies:
+   - **No stored prime list for the last level**: stream it with a segmented sieve (`PrimeCursor` in `src/core`).
+   - **Split ranges of the last prime, not only subtrees**: the tree has few internal nodes (`split_region` in `src/core` splits by value).
+   - **Fallbacks if a level turns out too wide**:
+     - *cut nodes*, as in McGown–Sorenson: stop at a prefix of small primes and sieve p ≡ 1 (mod prefix product) over the node's uncovered interval, factoring p − 1 by sieving;
+     - *unknown primes as large primes*: a cut node puts its unknown primes (each > P) into ε (`SplitLimits::unknown_count` in `src/core/modified_sieve.hpp`).
+3. **Large ω (13–16) looks like Grosswald**: few, small primes, small trees.
 4. **d_max is large.** At ω = 9, Q ≈ 2·10⁸ and p* ≈ 5·10¹⁶ give d up to ~10⁸. Enumerate the S-smooth d directly (rad(d) | Q) rather than looping d = 1..d_max.
 5. **α = 0.660 is a modest step** from 0.661 in these numbers (p* up ~0.1–0.75 decades per ω); McGown–Sorenson's "infeasible" refers to their method's cost, not to a new hard ω.
 6. **Arithmetic sizes are small**: p < 10²², so 2-limb p and 3-limb p² cover everything in the hard range.

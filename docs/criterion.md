@@ -7,7 +7,7 @@ Working notes. The derivations below are sketches that must be written out caref
 Fix α ∈ (1/2, 1) and a prime p, and let H = ⌊p^α⌋ (so H > p^{1/2}). Let A = {1, …, H} ⊂ (Z/pZ)^×. Then:
 
 - K = A(p₀) √p log p bounds |Σ_{n≤H} χ(n)| for every non-principal χ mod p, uniformly in its order, for p ≥ p₀ (Chen, Lemma 2.1). A(p₀) = 1/(2π) + 0.8204/√p₀ + 1.0285/(√p₀ log p₀).
-- N₂(H) ≤ c₂ H p^{−1/4}, with c₂ = √5 π (Chen, Theorem 1.3) or c₂ = 5π (as quoted by McGown–Sorenson).
+- N₂(H) ≤ c₂ H p^{−1/4}. **Decision (25/11/26): use c₂ = 5π**, the constant as quoted by McGown–Sorenson, since it is the larger (safer) value. Chen's Theorem 1.3 states c₂ = √5 π. **TODO:** recheck Chen's proof of Theorem 1.3 (in particular the step Σ I_λ² ≤ p(J₁ + ⋯ + J_H)²) before ever switching to √5π. The effect is small (thresholds move by ≤ 0.02 decades at p ≈ 10¹⁶–10²¹), because the term is multiplied by p^{−1/4}.
 - h(p) ≤ H < p^α whenever N₁(H) > N₂(H).
 
 ## 2. Bagger–Punch Theorem 1 in Chen's setting
