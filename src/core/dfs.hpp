@@ -207,7 +207,7 @@ public:
      */
     template <class Emit, class Poll>
     void run_region(Emit& emit, Poll&& poll, CoreCounters& counters) {
-        const std::size_t limit = policy_->depth_limit();
+        [[maybe_unused]] const std::size_t limit = policy_->depth_limit(); // Only in asserts
         while (true) {
             poll(*this);
             const std::size_t d = depth_;

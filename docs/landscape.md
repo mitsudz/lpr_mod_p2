@@ -52,6 +52,8 @@ Here large primes do help: putting l in ε cuts the range of the last prime by 2
    | 14 | ≥ 6.5·10⁵ | ≥ 2.6·10⁷ | ≥ 7.7·10⁷ | 1.2·10⁵ |
    | 15 | 1.5·10⁵ | 1.8·10⁶ | 3.5·10⁶ | 8.2·10³ |
 
+   **Superseded by the C++ dry run (`hp_search.md`)**: the leaf counts agree (ω = 9: 3.9·10⁸; ω = 15: 1.8·10⁶), but this script's candidate counts are too high at low ω. It counted every S-smooth d ≤ p*/Q, including those giving p below the floor; ω = 9 has 5.1·10⁸ candidates, not 4.1·10⁹. The partial runs were also far from complete: ω = 12 has more than 2·10⁹ supports.
+
    "≥" marks runs stopped by the 25-minute limit (partial counts, lower bounds). For comparison, the Grosswald ω = 32 run had 6.1·10⁹ supports and 9.0·10⁹ candidates (about 1 h on 24 threads), and ω = 31 had 7.1·10¹² candidates. So the full search looks feasible for every ω here. ω = 10 is probably the largest; a C++ dry run will give exact counts. What this implies:
    - **No stored prime list for the last level**: stream it with a segmented sieve (`PrimeCursor` in `src/core`).
    - **Split ranges of the last prime, not only subtrees**: the tree has few internal nodes (`split_region` in `src/core` splits by value).

@@ -62,6 +62,7 @@ Notation: rad(p − 1) = e·p₁⋯p_s, where p₁ ≤ … ≤ p_s are the **s l
 3. **9 ≤ ω ≤ 16** is the hard range. They use a **16-bit mask**: bit i says whether the i-th prime (2, 3, 5, …, 53) divides p − 1. Each odd mask gives exact knowledge of which small primes are in the support, hence a better lower bound on δ, with s = ω − 2. For each mask the gap [lower, upper] of p not covered is written out.
 4. A second program (SageMath) takes each (mask, gap), builds the modulus from the mask, sieves the arithmetic progression for primes in the gap, and computes h(p) for each. No third program (full-support enumeration) was needed for h(p).
 5. Floor of the search: 10¹⁶, from their own computation.
+6. **Cost:** no figure is given for Theorem 4. For the analogous Theorem 3 search (§3.1) the mask program "takes under a minute" and the SageMath gap-sieving script took "about five hours"; §3.2 says Theorem 4's programs work "in roughly the same way". The 645-day / 3M CPU-hour figure is the exhaustive table for p ≤ 10¹⁶ (the floor), **not** the α = 0.661 search. So the cost to beat for reproducing 0.661 is hours, not 645 days.
 
 So their tree is a fixed 16-level DFS (a "cut" at depth 16 in the framework language of `../least-primitive-roots-computation/tex/algorithm_summary.md`) followed by sieving arithmetic progressions. There is no domination pruning, no per-node minimal completion, and no large-prime set.
 

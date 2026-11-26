@@ -4,7 +4,8 @@ Project notes. Start with `plan.md` (what we are doing and in what order); the r
 
 | File | Contents |
 |---|---|
-| [`plan.md`](plan.md) | **Plan of record**: decisions taken, milestones (M1 done), open questions. |
+| [`plan.md`](plan.md) | **Plan of record**: decisions taken, milestones (M1, M2 done; M3 nearly), open questions. |
+| [`hp_search.md`](hp_search.md) | The h(p) search policy (`src/hp/policy.hpp`), the dry run and the `hp` binary: what a node stores, why it is sound, tests, measured support and candidate counts. |
 | [`core.md`](core.md) | The reusable search library in `src/core`: layout, how to write a policy, how to run a search, soundness rules, test invariants. |
 | [`papers.md`](papers.md) | What each paper in `papers/` gives us: Chen (inequality (2.5)), McGown–Sorenson (how they proved α = 0.661), Bagger–Punch (the modified prime sieve, Theorem 1). Exact statements, constants, and points to watch. |
 | [`criterion.md`](criterion.md) | The combined criterion for h(p): Bagger–Punch Theorem 1 applied to Chen's setting, how it compares with (2.5), its monotonicity (what licenses pruning), and what "exact" evaluation means when the bound contains p^α and log p. |

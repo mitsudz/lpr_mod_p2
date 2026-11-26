@@ -11,7 +11,8 @@ It provides a domination-pruned depth-first search over increasing tuples of pri
 | `policy.hpp` | `SearchPolicy` concept, `Verdict`, `Expansion`, `EmitFor` |
 | `task.hpp` | `Task` (a region plus position, as prime values), `tasks_disjoint`, `to_text` / `from_text` |
 | `dfs.hpp` | `DfsStack<P>` (`run_region`, `restore`, `task`, `load`, `sibling_fate`), `Region`, `run_single`, `run_tasks` |
-| `modified_sieve.hpp` | `SieveNumber` concept, `for_each_positional_split`, `best_split`, `sieve_threshold` |
+| `modified_sieve.hpp` | `SieveNumber` concept, `SplitShape`, `SplitWindow`, `UnknownLarge`, `SplitStrategy` (fixed / window / local), `SplitEvaluator`, `choose_split`, `for_each_positional_split`, `sieve_threshold` |
+| `arithmetic_kernel/dyadic.hpp` | `Dyadic` (certified integer-only interval arithmetic), `log2_of_integer`, `log2`, `pi_bounds`, `ln2_bounds`, `integer_root` |
 | `arithmetic_kernel/primes.hpp` | `is_prime_u64` (deterministic Miller–Rabin), `primes_up_to`, `PrimeSource`, `PrimeCursor` |
 | `parallelism_kernel/split.hpp` | `split_region`, `run_split_test` |
 | `parallelism_kernel/scheduler.hpp` | `Scheduler<P, Problem, EmitFactory>`, `SchedulerOptions`, `make_scheduler` |
@@ -95,6 +96,52 @@ The emit factory is called once per worker, with that worker's private problem c
 - The modified-sieve quantities equal a direct evaluation of BP Theorem 1. The s₂ = 0 case equals Corollary 8. Unknown large primes behave as stated. A fixed positional split's N/D never increases under domination.
 - `make test-asan` (ASan + UBSan) and `make test-tsan` run clean, and `make core-standalone` compiles every header from a copy outside the project.
 
+## The modified sieve: choosing a split
+
+Every admissible split (s₁ ≥ 1, D > 0) of Bagger–Punch Theorem 1 gives a valid criterion. So the split choice only affects how much is pruned, never soundness, and it need not be exhaustive.
+
+```cpp
+dfscore::SplitEvaluator<double> screen;            // reusable: reset() per support, evaluate(shape) is O(1)
+screen.reset(support_primes, dfscore::UnknownLarge{/*count*/ 0, /*lower_bound*/ 0});
+
+auto fixed  = dfscore::SplitStrategy::fixed({/*kernel*/ 2, /*large*/ 0});          // 1 evaluation
+auto window = dfscore::SplitStrategy::all_in({/*kernel*/ 1, 4, /*large*/ 0, 2});    // every shape in the ranges
+auto local  = dfscore::SplitStrategy::local(parent_shape, {0, 6, 0, 3});           // hill-climb from parent_shape
+
+std::size_t evaluations;
+auto best = dfscore::choose_split(screen, local, &evaluations);  // minimises N/D; or pass a custom score
+// Certify only the chosen shape:
+dfscore::SplitEvaluator<dfscore::Dyadic> certify(support_primes);
+auto certified = certify.evaluate(best->shape);  // D and N as certified intervals; nullopt unless D is certainly > 0
+```
+
+The local search moves one step in kernel size and/or large count (including moving one prime between the kernel and the large set) while the score improves.
+- On random supports from (2, 0) with kernel ≤ 6 and large ≤ 3, it found the window's optimum in 92% of trials, using about 15 evaluations instead of about 100.
+- It can stop at a local optimum; that costs only pruning strength.
+- Seeding it with the parent node's shape should make it cheaper still in a DFS.
+
+## Certified arithmetic: `Dyadic`
+
+A `Dyadic` is an interval [lower, upper] with both ends m / 2⁶⁴, with m a signed 128-bit integer, so magnitudes stay below 2⁶³ and the absolute resolution is 2⁻⁶⁴.
+- Every operation rounds its lower end down and its upper end up, so the true value always lies inside.
+- `a < b` means *certainly* less (`a.upper < b.lower`), and `certainly_positive()` is lower > 0. A decision taken on Dyadic values is therefore always correct; rounding can only make a test give up.
+- Overflow throws `std::overflow_error`. Dividing by an interval that is not certainly positive throws `std::domain_error`.
+- It satisfies `SieveNumber`, so the sieve quantities can be computed in it directly.
+
+Also in `dyadic.hpp`:
+- `log2_of_integer(n)` for n up to 128 bits, and `log2(x)` for a certainly positive `Dyadic`. Both are computed bit by bit (normalise, square, read off a bit) with directed rounding, and are within a few 2⁻⁶⁴ of the truth.
+- `pi_bounds()` and `ln2_bounds()`: one-ulp intervals.
+- `integer_root(n, k)` = ⌊n^{1/k}⌋ for 128-bit n.
+
+Costs on an M2 (release build):
+- one multiply + add + three integer divisions ≈ 60 ns;
+- `log2` of a 54-bit integer ≈ 630 ns;
+- resetting a `SplitEvaluator<Dyadic>` for a 16-prime support and evaluating one shape ≈ 0.8 µs, against 0.04 µs in `double`.
+
+Dividing by an exact integer (a prime) has a fast path. Dividing by a general interval uses a 192-bit long division and is much slower, so avoid it in hot paths. The intended pattern is to screen in `double` and certify only decisions.
+
+Tests check every operation's result against exact rationals (`tests/core/exact_rational.hpp`). Floating-point references cannot check 2⁻⁶⁴ intervals: `long double` has only 53 bits on Apple silicon. `log2`, π and ln 2 are checked against 80-digit references (`scratch/dyadic_reference.py`).
+
 ## Not yet in the core
 
-Checkpoint files, the progress monitor and logging, MPI and pool mode (`mpi_kernel/`), fixed-width Montgomery arithmetic and trial division (`arithmetic_kernel/`), and an exact or interval number type for the sieve. Each is to be added as needed by the h(p) search.
+Checkpoint files, the progress monitor and logging, MPI and pool mode (`mpi_kernel/`), and fixed-width Montgomery arithmetic and trial division (`arithmetic_kernel/`). Each is to be added as needed by the h(p) search.

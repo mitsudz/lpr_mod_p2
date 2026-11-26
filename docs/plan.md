@@ -13,6 +13,8 @@ Goal: prove h(p) < p^α for all primes p (h = least primitive root mod p²), fir
 | 25/11/26 | `src/core` is reusable: **C++20** with concepts, **no dependencies** (no GMP), header-only, and its DFS children are **prime values** (streamed by a segmented sieve), not table indices. |
 | 25/11/26 | Use full words in identifiers (`high` / `low`, not `hi` / `lo`). |
 | 25/11/26 | Test first at α > 0.75 with a **configurable floor** below 10¹⁶ (at 10¹⁶ there is nothing to search at α = 0.75), then α = 0.661, then 0.660. |
+| 26/11/26 | **Configurable split choice**, never exhaustive by necessity. Every split is sound, so the choice only affects pruning strength. Strategies: *fixed* shape (kernel size, number of large primes), *window* (all shapes in given ranges), and *local search* (hill-climb from a start shape, e.g. the parent node's). Rank shapes with cheap floating point; certify only the chosen one. |
+| 26/11/26 | **Integer-only certified arithmetic: dyadic intervals**, no GMP rationals. Values are [lower, upper] with both ends m / 2⁶⁴ (signed 128-bit m), rounded outward, with certain comparisons only. log₂ is computed bit by bit with directed rounding, π and ln 2 are stored as dyadic bounds, and integer roots handle p^{−1/4}. The analytic side of (BP-h) is compared in the log₂ domain. Lives in `src/core/arithmetic_kernel/dyadic.hpp` (no dependencies). |
 
 ## Milestones
 
@@ -22,24 +24,40 @@ The policy interface, generic DFS with replay, splitting by value, the work-stea
 
 ### M2. The h(p) criterion, exactly
 
-The analytic + arithmetic test (BP-h) of `criterion.md` §2, evaluated rigorously, in a problem directory outside `src/core` (e.g. `src/hp/`).
+The analytic + arithmetic test (BP-h) of `criterion.md` §2, evaluated rigorously.
 
-1. A number type for the sieve quantities (D, N), plugged into `modified_sieve.hpp` as its `SieveNumber`. Options:
-   - exact rationals (GMP `mpq_class`), since D and N are rational in the primes;
-   - intervals with outward rounding (MPFR).
-2. A certified threshold p*(S): the largest p not covered by (BP-h) for a support (or its minimal completion), found by bisection on p with conservative bounds:
-   - A(p₀) and π bounded by rationals;
-   - log p bounded above;
-   - p^α compared via integers, e.g. H^1000 vs p^661 for α = 0.661;
-   - c₂ p^{−1/4} bounded at the node's smallest p.
+1. **In `src/core` (done 26/11/26):**
+   - `arithmetic_kernel/dyadic.hpp`: the dyadic interval type (a `SieveNumber`), certified log₂ of integers and dyadics, π and ln 2 bounds, and integer k-th roots;
+   - `modified_sieve.hpp`: split strategies (fixed / window / local search) through a reusable `SplitEvaluator`.
+2. **Done 26/11/26: `src/hp/criterion.hpp`** (`CertifiedCriterion`, `ScreeningCriterion`, `guided_last_uncovered`), tested by `tests/hp/test_criterion.cpp` against the exact reference `scratch/criterion_reference.py`.
+   - **Soundness:** in all 27 reference cases, the certified threshold is never below the exact one.
+   - **Tightness:** within 10⁻⁸–10⁻¹⁰ relative at p ≈ 10¹⁶–10²¹, and ≤ 10⁻⁶ at p ≈ 10⁸.
+   - **Cost:** one certified test ≈ 3.5 µs; a guided threshold ≈ 7 µs (about 2 certified tests), against ≈ 330 µs for bisection.
 
-   A fast floating-point version screens first; floating point may only decide *not* to prune.
-3. Tests:
+   It is a certified test of (BP-h) for one support and one split at a given p, in the log₂ domain:
+
+   log₂(D − c₂·p^{−1/4}) + log₂ H  >  log₂ N + log₂ A(p₀) + ½ log₂ p + log₂ ln p
+
+   - H = ⌊p^α⌋: log₂ H ≥ α·log₂ p − 3x, with x = p^{−α} ≤ (p^{−1/8})^{⌊8α⌋}.
+   - p^{−1/4} and p^{−1/8}: bounded above by scaled integer roots, 2^s / ⌊(p·2^{ks})^{1/k}⌋, which keep about 124/k bits.
+   - ⌊p^α⌋ > √p (needed by Chen's N₂ bound): ensured by (α − ½)·log₂ p ≥ 1.
+   - The floor must satisfy ln p₀ > 1/(α − ½) (monotonicity in p); the constructor refuses smaller floors.
+   - ln p = log₂ p · ln 2.
+   - A(p₀) has dyadic bounds.
+
+   A prune needs only this test at one p (the node's smallest possible p). The full threshold p*(S) is a bisection over integer p, needed only to store bounds at internal nodes. Leaves may use the inherited bound for d_max, which is sound but less tight.
+3. Screening: choose the split and decide "clearly not prunable" in `double`. Only a prune is certified, with the dyadic type, for the single chosen split.
+4. Tests (done):
    - the floating-point and certified versions agree away from the boundary;
-   - the certified p* is never below the floating-point p*;
-   - `scratch/landscape.py` per-ω thresholds are reproduced (gap range ω = 9–16 at α = 0.661, none at α = 0.75 with floor 10¹⁶).
+   - the certified p* is never below the exact reference p*, and is close to it;
+   - the per-ω thresholds of `scratch/landscape.py` are reproduced: at α = 0.661 the minimal supports give p* = 10^16.69 (ω = 9) … 10^20.74 (ω = 16), and at α = 0.75 with floor 10¹⁶ the criterion already holds at the floor;
+   - a floor too small for monotonicity is refused.
+
+**M2 is complete.**
 
 ### M3. The h(p) search policy and a dry run
+
+**Status 26/11/26:** items 1–3 done (`docs/hp_search.md`). `HpPolicy` prunes only through `max_choice` (a certified per-node bound on the next prime), so every mode searches the identical tree. The leaf bounds come from a per-node grid of certified thresholds. Tests: brute force at α = ¾ with floor 10⁸ for ω = 4–7, and all modes identical. Item 4 is done: α = 0.661 for ω = 9–16 gives 2.68·10¹⁰ supports and 7.38·10¹⁰ candidates in total, with 97% of the candidates at ω = 10–12 (table in `hp_search.md`). With the extrapolated 0.3–1 µs per candidate, a full run would take roughly 10–30 core-hours. The Python candidate estimates were too high at low ω: they counted p below the floor.
 
 1. `HpPolicy` (a `SearchPolicy`), with configuration ω, α, floor and split limits.
    - **Node:** prefix product, prefix primes' reciprocal data, and the stored bound p* (inherited, as `cor4_bound` in lpr).

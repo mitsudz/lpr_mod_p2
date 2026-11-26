@@ -1,11 +1,12 @@
-# Build and test the reusable core (src/core) and, later, the h(p) search.
+# Build and test the reusable core (src/core) and the h(p) search (src/hp).
 #
-#   make test             build and run the core tests (optimised, asserts on)
+#   make test             build and run the core and hp tests (optimised, asserts on)
 #   make test-asan        the same under AddressSanitizer + UBSan
 #   make test-tsan        the threaded tests under ThreadSanitizer
 #   make core-standalone  check src/core moves cleanly: every header compiles on
 #                         its own from a copy outside the project, with no
 #                         include paths, and a test builds against the copy
+#   make hp               build the search binary build/release/hp (-O3, no asserts)
 #   make clean
 
 CXX      ?= c++
@@ -16,12 +17,15 @@ LDFLAGS  += -pthread
 INCLUDES := -Isrc -Itests/core
 
 BUILD    := build
-TESTS    := test_primes test_dfs test_scheduler test_modified_sieve
+TESTS    := test_primes test_dyadic test_modified_sieve test_dfs test_scheduler
+HP_TESTS := test_criterion test_policy
+ALL_TESTS := $(TESTS) $(HP_TESTS)
 THREADED := test_dfs test_scheduler
 CORE_HEADERS := $(shell find src/core -name '*.hpp')
-TEST_HEADERS := $(wildcard tests/core/*.hpp)
+HP_HEADERS := $(shell find src/hp -name '*.hpp')
+TEST_HEADERS := $(wildcard tests/core/*.hpp) $(wildcard tests/hp/*.inc)
 
-.PHONY: all test test-asan test-tsan core-standalone clean
+.PHONY: all hp test test-asan test-tsan core-standalone clean
 
 all: test
 
@@ -30,16 +34,24 @@ $(BUILD)/release/%: tests/core/%.cpp $(CORE_HEADERS) $(TEST_HEADERS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(STD) $(WARN) $(CXXFLAGS) $(INCLUDES) $< -o $@ $(LDFLAGS)
 
-test: $(addprefix $(BUILD)/release/,$(TESTS))
-	@for t in $(TESTS); do $(BUILD)/release/$$t || exit 1; done
+$(BUILD)/release/%: tests/hp/%.cpp $(CORE_HEADERS) $(HP_HEADERS) $(TEST_HEADERS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(STD) $(WARN) $(CXXFLAGS) $(INCLUDES) $< -o $@ $(LDFLAGS)
+
+test: $(addprefix $(BUILD)/release/,$(ALL_TESTS))
+	@for t in $(ALL_TESTS); do $(BUILD)/release/$$t || exit 1; done
 
 # ---- Sanitizers ----
 $(BUILD)/asan/%: tests/core/%.cpp $(CORE_HEADERS) $(TEST_HEADERS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(STD) $(WARN) -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined $(INCLUDES) $< -o $@ $(LDFLAGS)
 
-test-asan: $(addprefix $(BUILD)/asan/,$(TESTS))
-	@for t in $(TESTS); do $(BUILD)/asan/$$t || exit 1; done
+$(BUILD)/asan/%: tests/hp/%.cpp $(CORE_HEADERS) $(HP_HEADERS) $(TEST_HEADERS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(STD) $(WARN) -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined $(INCLUDES) $< -o $@ $(LDFLAGS)
+
+test-asan: $(addprefix $(BUILD)/asan/,$(ALL_TESTS))
+	@for t in $(ALL_TESTS); do $(BUILD)/asan/$$t || exit 1; done
 
 $(BUILD)/tsan/%: tests/core/%.cpp $(CORE_HEADERS) $(TEST_HEADERS)
 	@mkdir -p $(dir $@)
@@ -62,6 +74,13 @@ core-standalone:
 	@echo "Building test_dfs against the copy"
 	$(CXX) $(STD) $(WARN) $(CXXFLAGS) -I$(BUILD)/standalone -Itests/core tests/core/test_dfs.cpp -o $(BUILD)/standalone/test_dfs $(LDFLAGS)
 	@$(BUILD)/standalone/test_dfs
+
+# ---- The h(p) binary ----
+hp: $(BUILD)/release/hp
+
+$(BUILD)/release/hp: src/hp/main.cpp $(CORE_HEADERS) $(HP_HEADERS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(STD) $(WARN) -O3 -DNDEBUG $(INCLUDES) $< -o $@ $(LDFLAGS)
 
 clean:
 	rm -rf $(BUILD)
