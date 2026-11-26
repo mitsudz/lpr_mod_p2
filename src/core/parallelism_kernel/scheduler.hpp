@@ -28,7 +28,8 @@
  * steal loop). A stopping worker first publishes its statistics, so while all
  * are stopped the RunStats cover exactly the work before their positions.
  * remaining_tasks() then lists every region as a Task (each verified by replay
- * against the live frames), and resume() lets the workers continue.
+ * against the live frames), and resume() lets the workers continue, or
+ * abandon() ends the run there (after the tasks are saved, e.g. on a signal).
  *
  * Extension point (not implemented yet): an external endpoint for MPI, as in
  * lpr, would be one more thief id that adds tasks and requests donations.
@@ -118,8 +119,8 @@ public:
         for (auto& thread : threads) {
             thread.join();
         }
-        assert(active_.load() == 0);
-        assert(pending_.empty());
+        assert(abandoned() || active_.load() == 0);
+        assert(abandoned() || pending_.empty());
     }
 
     // Regions that currently exist (for progress logs; approximate)
@@ -150,6 +151,21 @@ public:
         std::lock_guard<std::mutex> lock(pause_mutex_);
         release_locked();
     }
+
+    /*
+     * While paused (after pause() returned Paused): end the run without
+     * finishing it. Every worker leaves its region where it is and exits, so
+     * run() returns. The work after the paused positions is not done: call this
+     * only after saving remaining_tasks() (e.g. in a checkpoint).
+     */
+    void abandon() {
+        std::lock_guard<std::mutex> lock(pause_mutex_);
+        assert(pause_requested_.load() && parked_ == options_.workers);
+        abandoned_.store(true, std::memory_order_relaxed);
+        release_locked();
+    }
+
+    bool abandoned() const { return abandoned_.load(std::memory_order_relaxed); }
 
     /*
      * While paused: every region that still exists, as Tasks. Each is checked by
@@ -238,6 +254,7 @@ private:
 
     // Pausing: guarded by pause_mutex_, except the flag, which workers poll without the lock
     std::atomic<bool> pause_requested_{false};
+    std::atomic<bool> abandoned_{false}; // Set while paused; workers then exit (abandon())
     std::mutex pause_mutex_;
     std::condition_variable pause_cv_;
     unsigned parked_ = 0;
@@ -278,9 +295,11 @@ private:
         std::size_t iterations = 0;
 
         // Between DFS iterations: stop for a pause, answer a waiting thief, publish now and then
-        auto poll = [&](Stack& st) {
+        // Returns false once the run is abandoned (the region is then left unfinished)
+        auto poll = [&](Stack& st) -> bool {
             if (pause_requested()) {
                 park(id, &st, local);
+                if (abandoned()) return false;
             }
             if (self.request.load(std::memory_order_relaxed) != -1) {
                 answer(self, &st, local);
@@ -289,10 +308,12 @@ private:
                 iterations = 0;
                 local.maybe_publish(stats_, options_.publish_interval);
             }
+            return true;
         };
 
         while (find_work(id, *stack, rng, local)) {
             stack->run_region(emit, poll, local.core);
+            if (abandoned()) break;
             active_.fetch_sub(1); // This worker's region is finished
         }
         local.publish(stats_);
@@ -395,6 +416,7 @@ private:
         while (true) {
             if (pause_requested()) {
                 park(id, nullptr, local);
+                if (abandoned()) return finish(false);
             }
             answer(self, nullptr, local); // Nothing to give
             if (take_pending(stack)) {
@@ -424,6 +446,7 @@ private:
             while ((state = self.mailbox_state.load(std::memory_order_acquire)) == EMPTY) {
                 if (pause_requested()) {
                     park(id, nullptr, local); // The request stays posted; the victim answers after the pause
+                    if (abandoned()) return finish(false);
                 }
                 answer(self, nullptr, local);
                 if (active_.load() == 0) {

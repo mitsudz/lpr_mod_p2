@@ -7,6 +7,7 @@
 #                         its own from a copy outside the project, with no
 #                         include paths, and a test builds against the copy
 #   make hp               build the search binary build/release/hp (-O3, no asserts)
+#   make test-hp-checkpoint  interrupt / resume chains of the hp binary
 #   make clean
 
 CXX      ?= c++
@@ -17,15 +18,15 @@ LDFLAGS  += -pthread
 INCLUDES := -Isrc -Itests/core
 
 BUILD    := build
-TESTS    := test_primes test_dyadic test_modified_sieve test_dfs test_scheduler
-HP_TESTS := test_criterion test_policy
+TESTS    := test_primes test_dyadic test_modified_sieve test_dfs test_scheduler test_checkpoint
+HP_TESTS := test_criterion test_policy test_verify
 ALL_TESTS := $(TESTS) $(HP_TESTS)
-THREADED := test_dfs test_scheduler
+THREADED := test_dfs test_scheduler test_checkpoint
 CORE_HEADERS := $(shell find src/core -name '*.hpp')
 HP_HEADERS := $(shell find src/hp -name '*.hpp')
 TEST_HEADERS := $(wildcard tests/core/*.hpp) $(wildcard tests/hp/*.inc)
 
-.PHONY: all hp test test-asan test-tsan core-standalone clean
+.PHONY: all hp test test-asan test-tsan test-hp-checkpoint core-standalone clean
 
 all: test
 
@@ -76,11 +77,33 @@ core-standalone:
 	@$(BUILD)/standalone/test_dfs
 
 # ---- The h(p) binary ----
+# The build commit (with "-dirty" for uncommitted changes) goes into every
+# checkpoint's fingerprint, so a checkpoint is only resumed by the same code.
+# HP_COMMIT (environment or make argument) overrides it, for builds from an
+# exported tree without .git (scripts/slurm/hp.slurm). EXTRA_CXXFLAGS (e.g.
+# -march=native) is added to the hp build.
+ifdef HP_COMMIT
+COMMIT := $(HP_COMMIT)
+else
+COMMIT := $(shell git rev-parse --short=12 HEAD 2>/dev/null || echo unknown)$(shell test -z "$$(git status --porcelain -- src 2>/dev/null)" || echo -dirty)
+endif
+HP_FLAGS := -O3 -DNDEBUG -DHP_COMMIT='"$(COMMIT)"' $(EXTRA_CXXFLAGS)
+
 hp: $(BUILD)/release/hp
 
-$(BUILD)/release/hp: src/hp/main.cpp $(CORE_HEADERS) $(HP_HEADERS)
+# Rebuilt whenever the commit changes (the stamp file records it)
+$(BUILD)/commit.$(COMMIT):
+	@mkdir -p $(BUILD)
+	@rm -f $(BUILD)/commit.*
+	@touch $@
+
+$(BUILD)/release/hp: src/hp/main.cpp $(CORE_HEADERS) $(HP_HEADERS) $(BUILD)/commit.$(COMMIT)
 	@mkdir -p $(dir $@)
-	$(CXX) $(STD) $(WARN) -O3 -DNDEBUG $(INCLUDES) $< -o $@ $(LDFLAGS)
+	$(CXX) $(STD) $(WARN) $(HP_FLAGS) $(INCLUDES) $< -o $@ $(LDFLAGS)
+
+# Interrupt / resume chains of the real binary (tests/hp/checkpoint_chain.sh)
+test-hp-checkpoint: $(BUILD)/release/hp
+	@tests/hp/checkpoint_chain.sh $(BUILD)/release/hp
 
 clean:
 	rm -rf $(BUILD)

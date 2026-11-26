@@ -1,35 +1,59 @@
-// hp: the h(p) < p^alpha support search for one omega (docs/plan.md, M3).
+// hp: the h(p) < p^alpha support search for one omega (docs/plan.md, docs/hp_search.md).
 //
-//   hp --omega N [--alpha 0.661] [--floor 1e16] [--threads T] --dry-run
+//   hp --omega N [--alpha 0.661] [--floor 1e16] [--threads T] [--dry-run]
 //      [--count-candidates] [--exact-leaf-bounds] [--leaf-grid G]
-//      [--kernel-max K] [--large-max L] [--mode parallel|single|split-test]
-//      [--split-interval I] [--progress SECONDS]
+//      [--kernel-max K] [--large-max L] [--trial-max P] [--root-limit G]
+//      [--checkpoint FILE] [--checkpoint-interval SECONDS] [--resume FILE] [--resume-any-commit]
+//      [--mode parallel|single|split-test] [--split-interval I] [--progress SECONDS]
 //
-// Only the dry run exists so far: it runs the DFS, counts the supports that
-// need work (and optionally their candidates p = Qd + 1), and prints a summary
-// whose DFS counters and checksum must agree across modes and thread counts.
+// Without --dry-run, every candidate p = Qd + 1 of every support that needs
+// work is verified: proven composite, or proven prime with h(p) < sqrt(p) <=
+// p^alpha. With --dry-run, only supports (and optionally candidates) are
+// counted. The DFS counters, checksum and problem counters agree across modes,
+// thread counts and checkpoint segments.
+//
+// Checkpoints (core misc_tooling/checkpoint.hpp, parallelism_kernel/run_control.hpp):
+// written every --checkpoint-interval seconds, on SIGTERM / SIGINT / SIGUSR1,
+// and at the end (marked complete). --resume continues one, in any mode and
+// with any thread count; it is refused if anything that determines the results
+// differs (the fingerprint), including the build commit unless
+// --resume-any-commit.
+//
+// Exit codes: 0 finished (a search: every candidate verified), 1 error,
+// 2 refused (usage, checkpoint mismatch or damage), 3 finished but not proven
+// (failures or unresolved candidates), 4 interrupted with a checkpoint written,
+// 5 interrupted without one.
 #include "hp/dry_run.hpp"
 #include "hp/policy.hpp"
+#include "hp/search.hpp"
+#include "hp/verify.hpp"
 
 #include "core/dfs.hpp"
-#include "core/parallelism_kernel/scheduler.hpp"
+#include "core/misc_tooling/checkpoint.hpp"
+#include "core/parallelism_kernel/run_control.hpp"
 #include "core/parallelism_kernel/split.hpp"
 
-#include <atomic>
 #include <chrono>
 #include <cctype>
 #include <cmath>
-#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
-#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <thread>
-#include <tuple>
+#include <type_traits>
+#include <unistd.h>
+
+#ifndef HP_COMMIT
+#define HP_COMMIT "unknown"
+#endif
 
 namespace {
+
+constexpr const char* CHECKPOINT_FORMAT = "hp-checkpoint";
+
+enum Exit : int { OK = 0, ERROR = 1, REFUSED = 2, NOT_PROVEN = 3, INTERRUPTED = 4, INTERRUPTED_UNSAVED = 5 };
 
 std::string decimal(hp::UInt128 n) {
     if (n == 0) return "0";
@@ -43,71 +67,249 @@ std::string decimal(hp::UInt128 n) {
 
 // "10000000000000000", "1e16" or "10^16"
 hp::UInt128 parse_integer(const std::string& text) {
-    auto power = [&](std::size_t at, std::size_t skip) {
-        hp::UInt128 mantissa = 0;
-        for (std::size_t i = 0; i < at; ++i) {
+    auto digits_value = [&](std::size_t from, std::size_t to) {
+        if (from >= to) throw std::invalid_argument("bad number: " + text);
+        hp::UInt128 n = 0;
+        for (std::size_t i = from; i < to; ++i) {
             if (!std::isdigit(static_cast<unsigned char>(text[i]))) throw std::invalid_argument("bad number: " + text);
-            mantissa = mantissa * 10 + hp::UInt128(text[i] - '0');
+            n = n * 10 + hp::UInt128(text[i] - '0');
         }
-        const int exponent = std::stoi(text.substr(at + skip));
-        if (exponent < 0 || exponent > 37) throw std::invalid_argument("bad exponent: " + text);
-        for (int i = 0; i < exponent; ++i) mantissa *= 10;
-        return mantissa;
-    };
-    if (auto e = text.find('e'); e != std::string::npos) return power(e, 1);
-    if (auto c = text.find('^'); c != std::string::npos) {
-        if (text.substr(0, c) != "10") throw std::invalid_argument("bad number: " + text);
-        hp::UInt128 n = 1;
-        const int exponent = std::stoi(text.substr(c + 1));
-        if (exponent < 0 || exponent > 37) throw std::invalid_argument("bad exponent: " + text);
-        for (int i = 0; i < exponent; ++i) n *= 10;
         return n;
+    };
+    auto exponent_of = [&](std::size_t from) {
+        const hp::UInt128 e = digits_value(from, text.size());
+        if (e > 37) throw std::invalid_argument("bad exponent: " + text);
+        return static_cast<int>(e);
+    };
+    hp::UInt128 mantissa;
+    int exponent = 0;
+    if (auto e = text.find('e'); e != std::string::npos) {
+        mantissa = digits_value(0, e);
+        exponent = exponent_of(e + 1);
+    } else if (auto c = text.find('^'); c != std::string::npos) {
+        if (text.substr(0, c) != "10") throw std::invalid_argument("bad number: " + text);
+        mantissa = 1;
+        exponent = exponent_of(c + 1);
+    } else {
+        mantissa = digits_value(0, text.size());
     }
-    hp::UInt128 n = 0;
-    if (text.empty()) throw std::invalid_argument("bad number: empty");
-    for (char c : text) {
-        if (!std::isdigit(static_cast<unsigned char>(c))) throw std::invalid_argument("bad number: " + text);
-        n = n * 10 + hp::UInt128(c - '0');
-    }
-    return n;
+    for (int i = 0; i < exponent; ++i) mantissa *= 10;
+    return mantissa;
 }
 
 void usage() {
-    std::cerr << "usage: hp --omega N [--alpha 0.661] [--floor 1e16] [--threads T] --dry-run\n"
+    std::cerr << "usage: hp --omega N [--alpha 0.661] [--floor 1e16] [--threads T] [--dry-run]\n"
                  "          [--count-candidates] [--exact-leaf-bounds] [--leaf-grid G]\n"
-                 "          [--kernel-max K] [--large-max L] [--mode parallel|single|split-test]\n"
-                 "          [--split-interval I] [--progress SECONDS]\n";
+                 "          [--kernel-max K] [--large-max L] [--trial-max P] [--root-limit G]\n"
+                 "          [--checkpoint FILE] [--checkpoint-interval SECONDS] [--resume FILE] [--resume-any-commit]\n"
+                 "          [--mode parallel|single|split-test] [--split-interval I] [--progress SECONDS]\n";
 }
 
-void print_summary(const dfscore::CoreCounters& core, const hp::DryRunCounters& problem, double seconds) {
-    const hp::UInt128 largest = problem.largest_bound();
-    std::printf("supports            %llu\n", (unsigned long long)problem.supports);
-    std::printf("supports_empty      %llu\n", (unsigned long long)problem.supports_empty);
-    std::printf("candidates          %llu\n", (unsigned long long)problem.candidates);
-    std::printf("largest_bound       %s (10^%.3f)\n", decimal(largest).c_str(),
-                largest > 0 ? std::log10(hp::to_double(largest)) : 0.0);
-    std::printf("largest_last_prime  %llu\n", (unsigned long long)problem.largest_last_prime);
-    std::printf("nodes_visited       %llu\n", (unsigned long long)core.nodes_visited);
-    std::printf("expansions          minimal_completion %llu, first_child_reused %llu, leaf %llu\n",
+void print_core(const dfscore::CoreCounters& core) {
+    std::printf("nodes_visited             %llu\n", (unsigned long long)core.nodes_visited);
+    std::printf("expansions                minimal_completion %llu, first_child_reused %llu, leaf %llu\n",
                 (unsigned long long)core.expansions_by_kind[hp::HpPolicy::MINIMAL_COMPLETION],
                 (unsigned long long)core.expansions_by_kind[hp::HpPolicy::FIRST_CHILD_REUSED],
                 (unsigned long long)core.expansions_by_kind[hp::HpPolicy::LEAF]);
-    std::printf("checksum            0x%016llx\n", (unsigned long long)core.checksum);
-    std::printf("regions_split       %llu\n", (unsigned long long)core.regions_split);
-    std::printf("seconds             %.2f\n", seconds);
+    std::printf("checksum                  0x%016llx\n", (unsigned long long)core.checksum);
 }
 
-} // namespace
+void print_problem(const hp::DryRunCounters& problem) {
+    const hp::UInt128 largest = problem.largest_bound();
+    std::printf("supports                  %llu\n", (unsigned long long)problem.supports);
+    std::printf("supports_empty            %llu\n", (unsigned long long)problem.supports_empty);
+    std::printf("candidates                %llu\n", (unsigned long long)problem.candidates);
+    std::printf("largest_bound             %s (10^%.3f)\n", decimal(largest).c_str(),
+                largest > 0 ? std::log10(hp::to_double(largest)) : 0.0);
+    std::printf("largest_last_prime        %llu\n", (unsigned long long)problem.largest_last_prime);
+}
 
-int main(int argc, char** argv) {
+void print_problem(const hp::SearchCounters& c) {
+    auto line = [](const char* name, std::uint64_t v) { std::printf("%-25s %llu\n", name, (unsigned long long)v); };
+    line("supports", c.supports);
+    line("supports_empty", c.supports_empty);
+    line("candidates", c.candidates);
+    line("composite_trial_division", c.composite_trial_division);
+    line("composite_base_2", c.composite_base_2);
+    line("composite_proven", c.composite_proven);
+    line("primes", c.primes);
+    line("h_differs_from_g", c.h_differs_from_g);
+    line("largest_g", c.largest_g);
+    line("largest_h", c.largest_h);
+    std::printf("%-25s %s\n", "largest_prime", decimal(c.largest_prime()).c_str());
+    std::printf("%-25s", "h_histogram");
+    for (std::size_t h = 0; h < hp::H_HISTOGRAM_SIZE; ++h) {
+        if (c.h_histogram[h]) {
+            std::printf(" %zu%s:%llu", h, h + 1 == hp::H_HISTOGRAM_SIZE ? "+" : "", (unsigned long long)c.h_histogram[h]);
+        }
+    }
+    std::printf("\n");
+    line("unresolved", c.unresolved);
+    line("failures", c.failures);
+}
+
+std::string progress_extra(const hp::DryRunCounters&) { return ""; }
+std::string progress_extra(const hp::SearchCounters& c) {
+    return ", primes " + std::to_string(c.primes) + ", unresolved " + std::to_string(c.unresolved) + ", failures "
+           + std::to_string(c.failures);
+}
+
+struct Settings {
     hp::PolicyConfig config;
-    config.omega = 0;
-    hp::DryRunOptions options;
+    hp::DryRunOptions dry_options;
+    hp::SearchOptions search_options;
     bool dry_run = false;
     unsigned threads = std::max(1u, std::thread::hardware_concurrency());
     std::string mode;
     std::size_t split_interval = 1000;
     double progress_seconds = 0;
+    std::uint32_t trial_max = 300;
+    std::uint64_t root_limit = 1 << 16;
+    std::string checkpoint_path;
+    double checkpoint_seconds = 600;
+    std::string resume_path;
+    bool resume_any_commit = false;
+};
+
+// Everything that determines the results (not threads, mode or intervals)
+dfscore::Fingerprint fingerprint_of(const Settings& s) {
+    dfscore::Fingerprint f;
+    const auto& c = s.config;
+    f.set("commit", HP_COMMIT);
+    f.set("run", s.dry_run ? "dry-run" : "search");
+    f.set("omega", std::to_string(c.omega));
+    f.set("alpha", std::to_string(c.criterion.alpha.numerator) + "/" + std::to_string(c.criterion.alpha.denominator));
+    f.set("floor", decimal(c.criterion.floor));
+    f.set("kernel_range", std::to_string(c.window.kernel_min) + ".." + std::to_string(c.window.kernel_max));
+    f.set("large_range", std::to_string(c.window.large_min) + ".." + std::to_string(c.window.large_max));
+    f.set("leaf_grid", std::to_string(c.leaf_grid));
+    f.set("exact_leaf_bounds", s.dry_options.exact_leaf_bounds ? "1" : "0");
+    if (s.dry_run) {
+        f.set("count_candidates", s.dry_options.count_candidates ? "1" : "0");
+    } else {
+        f.set("trial_division", "3.." + std::to_string(s.trial_max));
+        f.set("root_limit", std::to_string(s.root_limit));
+    }
+    return f;
+}
+
+/*
+ * Runs the search (dry run or full) and prints the summary. Returns the exit code.
+ */
+template <class Counters, class MakeEmit>
+int run(const Settings& s, const hp::HpPolicy& policy, const dfscore::PrimeSource& source, MakeEmit make_emit,
+        std::chrono::steady_clock::time_point start) {
+    if (s.mode == "split-test") {
+        dfscore::CoreCounters core;
+        Counters problem;
+        auto emit = make_emit(problem);
+        dfscore::run_split_test(policy, source, emit, core, s.split_interval, false);
+        print_problem(problem);
+        print_core(core);
+        std::printf("seconds                   %.2f\n",
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
+        return OK;
+    }
+
+    // The starting point: a fresh run, or a checkpoint
+    dfscore::Checkpoint<Counters> begin;
+    begin.format = CHECKPOINT_FORMAT;
+    begin.fingerprint = fingerprint_of(s);
+    if (!s.resume_path.empty()) {
+        dfscore::Checkpoint<Counters> saved;
+        saved.format = CHECKPOINT_FORMAT;
+        std::string error;
+        if (!dfscore::load(s.resume_path, saved, error)) {
+            std::cerr << "hp: cannot resume: " << error << "\n";
+            return REFUSED;
+        }
+        std::vector<std::string> ignored;
+        if (s.resume_any_commit) ignored.push_back("commit");
+        const auto differences = dfscore::fingerprint_differences(saved.fingerprint, begin.fingerprint, ignored);
+        if (!differences.empty()) {
+            std::cerr << "hp: cannot resume '" << s.resume_path << "': it was written by a different search:\n";
+            for (const auto& d : differences) std::cerr << "  " << d << "\n";
+            const std::string* commit = saved.fingerprint.find("commit");
+            if (!s.resume_any_commit && commit && *commit != HP_COMMIT && differences.size() == 1) {
+                std::cerr << "(only the build commit differs: --resume-any-commit accepts it)\n";
+            }
+            return REFUSED;
+        }
+        if (const std::string* commit = saved.fingerprint.find("commit"); commit && *commit != HP_COMMIT) {
+            std::printf("warning: resuming a checkpoint written by commit %s (this build: %s)\n", commit->c_str(), HP_COMMIT);
+        }
+        saved.fingerprint = begin.fingerprint; // Carry this build's commit forward
+        begin = std::move(saved);
+        std::printf("resumed from: %s (run %llu; %zu tasks; %llu supports and %llu candidates already done; %.0f s "
+                    "in earlier runs)%s\n",
+                    s.resume_path.c_str(), (unsigned long long)(begin.segments + 1), begin.tasks.size(),
+                    (unsigned long long)begin.problem.supports, (unsigned long long)begin.problem.candidates,
+                    begin.elapsed_seconds, begin.complete ? " [complete]" : "");
+    } else {
+        begin.tasks = {dfscore::DfsStack<hp::HpPolicy>::root_task(policy)};
+    }
+    if (!s.checkpoint_path.empty()) std::printf("checkpoint: %s every %.0f s\n", s.checkpoint_path.c_str(), s.checkpoint_seconds);
+    std::fflush(stdout);
+
+    dfscore::ControlOptions control;
+    control.scheduler.workers = s.mode == "single" ? 1 : s.threads;
+    control.checkpoint_path = s.checkpoint_path;
+    control.checkpoint_interval = std::chrono::milliseconds(static_cast<long long>(s.checkpoint_seconds * 1000));
+    control.progress_interval = std::chrono::milliseconds(static_cast<long long>(s.progress_seconds * 1000));
+
+    dfscore::RunResult<Counters> result;
+    try {
+        result = dfscore::run_controlled(
+            policy, source, begin, control, [&](unsigned, Counters& counters) { return make_emit(counters); },
+            [&](const dfscore::Progress<Counters>& p) {
+                std::fprintf(stderr, "progress: %.0f s, supports %llu, candidates %llu%s, nodes %llu, regions %u, idle %u\n",
+                             p.elapsed_seconds, (unsigned long long)p.problem.supports,
+                             (unsigned long long)p.problem.candidates, progress_extra(p.problem).c_str(),
+                             (unsigned long long)p.core.nodes_visited, p.active_regions, p.idle_workers);
+            });
+    } catch (const std::invalid_argument& e) { // A checkpoint's tasks do not replay or overlap
+        std::cerr << "hp: cannot resume: " << e.what() << "\n";
+        return REFUSED;
+    }
+    for (const auto& w : result.warnings) std::fprintf(stderr, "hp: warning: %s\n", w.c_str());
+
+    if (result.status != dfscore::RunStatus::Complete) {
+        const bool saved = result.status == dfscore::RunStatus::Interrupted;
+        std::printf("INTERRUPTED (signal %d): %s\n", dfscore::stop_signals::signal_number(),
+                    saved ? ("checkpoint written to " + s.checkpoint_path).c_str() : "no checkpoint written");
+        std::printf("saved so far:\n");
+        print_problem(result.problem);
+        print_core(result.core);
+        return saved ? INTERRUPTED : INTERRUPTED_UNSAVED;
+    }
+    print_problem(result.problem);
+    print_core(result.core);
+    if (result.checkpoints_written > 0) {
+        std::printf("checkpoints_written       %llu\n", (unsigned long long)result.checkpoints_written);
+    }
+    std::printf("seconds                   %.2f\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
+    if (result.segments > 1) {
+        std::printf("seconds_all_runs          %.2f (%llu runs)\n", result.elapsed_seconds, (unsigned long long)result.segments);
+    }
+
+    if constexpr (std::is_same_v<Counters, hp::SearchCounters>) {
+        if (result.problem.failures != 0 || result.problem.unresolved != 0) {
+            std::printf("RESULT: NOT PROVEN (%llu failures, %llu unresolved)\n", (unsigned long long)result.problem.failures,
+                        (unsigned long long)result.problem.unresolved);
+            return NOT_PROVEN;
+        }
+        std::printf("RESULT: every candidate verified: h(p) < p^alpha for every p with omega(p - 1) = %zu above the floor\n",
+                    s.config.omega);
+    }
+    return OK;
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    dfscore::stop_signals::install(); // First, so an early signal is not fatal
+    Settings s;
+    s.config.omega = 0;
     try {
         for (int i = 1; i < argc; ++i) {
             const std::string arg = argv[i];
@@ -115,95 +317,85 @@ int main(int argc, char** argv) {
                 if (i + 1 >= argc) throw std::invalid_argument(arg + " needs a value");
                 return argv[++i];
             };
-            if (arg == "--omega") config.omega = std::stoul(value());
-            else if (arg == "--alpha") config.criterion.alpha = hp::Alpha::parse(value());
-            else if (arg == "--floor") config.criterion.floor = parse_integer(value());
-            else if (arg == "--threads") threads = static_cast<unsigned>(std::stoul(value()));
-            else if (arg == "--dry-run") dry_run = true;
-            else if (arg == "--count-candidates") options.count_candidates = true;
-            else if (arg == "--exact-leaf-bounds") options.exact_leaf_bounds = true;
-            else if (arg == "--leaf-grid") config.leaf_grid = std::stoul(value());
-            else if (arg == "--kernel-max") config.window.kernel_max = std::stoul(value());
-            else if (arg == "--large-max") config.window.large_max = std::stoul(value());
-            else if (arg == "--mode") mode = value();
-            else if (arg == "--split-interval") split_interval = std::stoul(value());
-            else if (arg == "--progress") progress_seconds = std::stod(value());
-            else if (arg == "--help") { usage(); return 0; }
+            if (arg == "--omega") s.config.omega = std::stoul(value());
+            else if (arg == "--alpha") s.config.criterion.alpha = hp::Alpha::parse(value());
+            else if (arg == "--floor") s.config.criterion.floor = parse_integer(value());
+            else if (arg == "--threads") s.threads = static_cast<unsigned>(std::stoul(value()));
+            else if (arg == "--dry-run") s.dry_run = true;
+            else if (arg == "--count-candidates") s.dry_options.count_candidates = true;
+            else if (arg == "--exact-leaf-bounds") s.dry_options.exact_leaf_bounds = s.search_options.exact_leaf_bounds = true;
+            else if (arg == "--leaf-grid") s.config.leaf_grid = std::stoul(value());
+            else if (arg == "--kernel-max") s.config.window.kernel_max = std::stoul(value());
+            else if (arg == "--large-max") s.config.window.large_max = std::stoul(value());
+            else if (arg == "--trial-max") s.trial_max = static_cast<std::uint32_t>(std::stoul(value()));
+            else if (arg == "--root-limit") s.root_limit = std::stoull(value());
+            else if (arg == "--checkpoint") s.checkpoint_path = value();
+            else if (arg == "--checkpoint-interval") s.checkpoint_seconds = std::stod(value());
+            else if (arg == "--resume") s.resume_path = value();
+            else if (arg == "--resume-any-commit") s.resume_any_commit = true;
+            else if (arg == "--mode") s.mode = value();
+            else if (arg == "--split-interval") s.split_interval = std::stoul(value());
+            else if (arg == "--progress") s.progress_seconds = std::stod(value());
+            else if (arg == "--help") { usage(); return OK; }
             else throw std::invalid_argument("unknown option " + arg);
         }
-        if (config.omega == 0) throw std::invalid_argument("--omega is required");
-        if (!dry_run) throw std::invalid_argument("only --dry-run is implemented so far");
-        if (mode.empty()) mode = threads > 1 ? "parallel" : "single";
-        if (mode != "parallel" && mode != "single" && mode != "split-test") throw std::invalid_argument("bad --mode");
+        if (s.config.omega == 0) throw std::invalid_argument("--omega is required");
+        if (s.threads < 1) throw std::invalid_argument("--threads must be at least 1");
+        if (s.mode.empty()) s.mode = s.threads > 1 ? "parallel" : "single";
+        if (s.mode != "parallel" && s.mode != "single" && s.mode != "split-test") throw std::invalid_argument("bad --mode");
+        if (s.trial_max < 3) throw std::invalid_argument("--trial-max must be at least 3");
+        if (s.checkpoint_seconds <= 0) throw std::invalid_argument("--checkpoint-interval must be positive");
+        if (s.mode == "split-test" && (!s.checkpoint_path.empty() || !s.resume_path.empty())) {
+            throw std::invalid_argument("--mode split-test does not checkpoint");
+        }
+        if (!s.checkpoint_path.empty() && s.resume_path != s.checkpoint_path && ::access(s.checkpoint_path.c_str(), F_OK) == 0) {
+            throw std::invalid_argument("'" + s.checkpoint_path + "' exists: resume it with --resume " + s.checkpoint_path
+                                        + " or remove it");
+        }
+        if (!s.checkpoint_path.empty()) {
+            std::string error;
+            if (!dfscore::check_writable(s.checkpoint_path, error)) throw std::invalid_argument(error);
+        }
     } catch (const std::exception& e) {
         std::cerr << "hp: " << e.what() << "\n";
         usage();
-        return 2;
+        return REFUSED;
     }
 
     try {
         const auto start = std::chrono::steady_clock::now();
         dfscore::PrimeSource source;
-        const hp::HpPolicy policy(config, source);
-        std::printf("hp dry run: omega %zu, alpha %llu/%llu, floor %s, mode %s", config.omega,
-                    (unsigned long long)config.criterion.alpha.numerator,
-                    (unsigned long long)config.criterion.alpha.denominator, decimal(config.criterion.floor).c_str(),
-                    mode.c_str());
-        if (mode == "parallel") std::printf(", %u threads", threads);
-        if (mode == "split-test") std::printf(", split every %zu", split_interval);
-        std::printf("\nsplits: kernel <= %zu, large <= %zu; leaf bounds: %s (grid %zu); candidates %s\n",
-                    config.window.kernel_max, config.window.large_max,
-                    options.exact_leaf_bounds ? "exact" : "grid", config.leaf_grid,
-                    options.count_candidates ? "counted" : "not counted");
+        const hp::HpPolicy policy(s.config, source);
+        const auto& c = s.config;
+        std::printf("hp %s: omega %zu, alpha %llu/%llu, floor %s, mode %s", s.dry_run ? "dry run" : "search", c.omega,
+                    (unsigned long long)c.criterion.alpha.numerator, (unsigned long long)c.criterion.alpha.denominator,
+                    decimal(c.criterion.floor).c_str(), s.mode.c_str());
+        if (s.mode == "parallel") std::printf(", %u threads", s.threads);
+        if (s.mode == "split-test") std::printf(", split every %zu", s.split_interval);
+        std::printf(", commit %s\n", HP_COMMIT);
+        std::printf("splits: kernel %zu..%zu, large %zu..%zu; leaf bounds: %s (grid %zu)", c.window.kernel_min,
+                    c.window.kernel_max, c.window.large_min, c.window.large_max,
+                    s.dry_options.exact_leaf_bounds ? "exact" : "grid", c.leaf_grid);
+        if (s.dry_run) std::printf("; candidates %s\n", s.dry_options.count_candidates ? "counted" : "not counted");
+        else std::printf("; trial division 3..%u, roots up to %llu\n", s.trial_max, (unsigned long long)s.root_limit);
         const hp::UInt128 root_bound = policy.root().bound;
-        std::printf("root bound (first %zu primes): %s (10^%.3f)\n", config.omega, decimal(root_bound).c_str(),
+        std::printf("root bound (first %zu primes): %s (10^%.3f)\n", c.omega, decimal(root_bound).c_str(),
                     std::log10(hp::to_double(root_bound)));
         std::fflush(stdout);
 
-        dfscore::CoreCounters core;
-        hp::DryRunCounters problem;
-        if (mode == "single" || mode == "split-test") {
-            hp::DryRunEmit emit(policy, options, problem);
-            if (mode == "single") dfscore::run_single(policy, source, emit, core);
-            else dfscore::run_split_test(policy, source, emit, core, split_interval, false);
-        } else {
-            dfscore::RunStats<hp::DryRunCounters> stats;
-            dfscore::SchedulerOptions scheduler_options;
-            scheduler_options.workers = threads;
-            auto scheduler = dfscore::make_scheduler(
-                policy, source, scheduler_options, {dfscore::DfsStack<hp::HpPolicy>::root_task(policy)}, stats,
-                [&](unsigned, hp::DryRunCounters& counters) { return hp::DryRunEmit(policy, options, counters); });
-            std::mutex mutex;
-            std::condition_variable done_signal;
-            bool done = false;
-            std::thread monitor;
-            if (progress_seconds > 0) {
-                monitor = std::thread([&]() {
-                    std::unique_lock<std::mutex> lock(mutex);
-                    while (!done_signal.wait_for(lock, std::chrono::duration<double>(progress_seconds),
-                                                 [&]() { return done; })) {
-                        const auto [c, p] = stats.snapshot();
-                        const double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-                        std::fprintf(stderr, "progress: %.0f s, supports %llu, candidates %llu, nodes %llu, regions %u\n", t,
-                                     (unsigned long long)p.supports, (unsigned long long)p.candidates,
-                                     (unsigned long long)c.nodes_visited, scheduler->active_regions());
-                    }
-                });
-            }
-            scheduler->run();
-            {
-                std::lock_guard<std::mutex> lock(mutex);
-                done = true;
-            }
-            done_signal.notify_all();
-            if (monitor.joinable()) monitor.join();
-            std::tie(core, problem) = stats.snapshot();
+        if (s.dry_run) {
+            return run<hp::DryRunCounters>(
+                s, policy, source,
+                [&](hp::DryRunCounters& counters) { return hp::DryRunEmit(policy, s.dry_options, counters); }, start);
         }
-        const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-        print_summary(core, problem, seconds);
+        const dfscore::TrialDivision trial(3, s.trial_max);
+        const hp::Verifier verifier(&trial, s.root_limit);
+        return run<hp::SearchCounters>(
+            s, policy, source,
+            [&](hp::SearchCounters& counters) { return hp::SearchEmit(policy, verifier, s.search_options, counters); },
+            start);
     } catch (const std::exception& e) {
         std::cerr << "hp: " << e.what() << "\n";
-        return 1;
+        return ERROR;
     }
-    return 0;
 }

@@ -37,6 +37,15 @@ namespace dyadic_detail {
 __extension__ typedef unsigned __int128 uint128;
 __extension__ typedef __int128 int128;
 
+// Leading zero bits of a 128-bit value (128 for 0). std::countl_zero does not take
+// unsigned __int128 in libstdc++'s strict C++20 mode, so it is not used for it.
+constexpr int countl_zero_128(uint128 x) {
+    const auto high = static_cast<std::uint64_t>(x >> 64), low = static_cast<std::uint64_t>(x);
+    if (high != 0) return __builtin_clzll(high);
+    return low != 0 ? 64 + __builtin_clzll(low) : 128;
+}
+static_assert(countl_zero_128(1) == 127 && countl_zero_128(uint128{1} << 100) == 27 && countl_zero_128(0) == 128);
+
 inline constexpr unsigned FRACTION_BITS = 64;
 inline constexpr uint128 ONE = uint128{1} << FRACTION_BITS;
 inline constexpr uint128 LOW_MASK = (uint128{1} << 64) - 1;
@@ -281,7 +290,7 @@ namespace dyadic_detail {
 inline int128 log2_bound(uint128 m, int shift, bool round_up) {
     if (m == 0) throw std::domain_error("dyadic: log2 of a non-positive number");
     constexpr unsigned Y_BITS = 125;                // Fractional bits of y
-    const int e = 127 - std::countl_zero(m);        // 2^e <= m < 2^(e+1)
+    const int e = 127 - countl_zero_128(m);        // 2^e <= m < 2^(e+1)
     uint128 y;                                      // y = m / 2^e, in [1, 2), scaled by 2^Y_BITS
     if (e <= static_cast<int>(Y_BITS)) {
         y = m << (Y_BITS - e);
@@ -346,7 +355,7 @@ inline dyadic_detail::uint128 integer_root(dyadic_detail::uint128 n, unsigned k)
         }
         return true;
     };
-    const int bits = 128 - std::countl_zero(n);
+    const int bits = 128 - dyadic_detail::countl_zero_128(n);
     uint128 low = 1, high = uint128{1} << ((bits + k - 1) / k); // high^k > n
     while (high - low > 1) {                                    // Invariant: low^k <= n < high^k
         const uint128 mid = low + (high - low) / 2;

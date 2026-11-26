@@ -12,6 +12,7 @@
 
 #include "policy.hpp"
 
+#include "core/arithmetic_kernel/smooth.hpp"
 #include "core/misc_tooling/counters.hpp"
 
 #include <algorithm>
@@ -65,26 +66,7 @@ struct DryRunCounters {
 };
 static_assert(dfscore::CounterSet<DryRunCounters>);
 
-/*
- * The number of n in [1, limit] whose prime factors all lie in `primes`
- * (increasing). Recurses from the largest prime down; the work is about the
- * size of the answer times the number of primes.
- */
-inline std::uint64_t count_smooth(std::span<const std::uint64_t> primes, UInt128 limit) {
-    if (limit == 0) return 0;
-    // index: primes[0..index) may still be used
-    auto recurse = [&](auto& self, std::size_t index, UInt128 bound) -> std::uint64_t {
-        if (index == 0 || bound < 2) return 1; // Only n = 1 is left
-        const std::uint64_t q = primes[index - 1];
-        std::uint64_t count = 0;
-        for (UInt128 rest = bound;; rest /= q) {
-            count += self(self, index - 1, rest);
-            if (rest < q) break;
-        }
-        return count;
-    };
-    return recurse(recurse, primes.size(), limit);
-}
+using dfscore::count_smooth;
 
 class DryRunEmit {
 public:

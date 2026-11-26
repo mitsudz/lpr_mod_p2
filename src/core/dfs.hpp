@@ -28,6 +28,7 @@
 #include <cstdint>
 #include <span>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace dfscore {
@@ -203,13 +204,18 @@ public:
      * Searches the region in this stack, calling emit(node, primes) at every
      * Emit. poll(stack) is called at the top of every iteration, when the stack
      * is between nodes (a safe point); it may split the region, which only moves
-     * the base depth down or lowers base_high.
+     * the base depth down or lowers base_high. If poll returns bool, false
+     * abandons the region at once (the stack is left at that safe point).
      */
     template <class Emit, class Poll>
     void run_region(Emit& emit, Poll&& poll, CoreCounters& counters) {
         [[maybe_unused]] const std::size_t limit = policy_->depth_limit(); // Only in asserts
         while (true) {
-            poll(*this);
+            if constexpr (std::is_same_v<std::invoke_result_t<Poll&, DfsStack&>, bool>) {
+                if (!poll(*this)) return;
+            } else {
+                poll(*this);
+            }
             const std::size_t d = depth_;
             Frame& frame = frames_[d];
             const std::uint64_t value = frame.cursor.current();

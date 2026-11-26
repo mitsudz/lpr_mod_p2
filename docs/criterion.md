@@ -79,3 +79,34 @@ Sizes: in the hard range p < 10²² < 2^{74}, so p fits in 2 limbs and p² < 2^{
 ## 6. Floor of the search
 
 Below 10¹⁶ we rely on McGown–Sorenson's full computation of h(p) (Theorem 2 plus the record table: every record g(p) is below p^{0.661}; the two primes with g(p) ≠ h(p), 40487 and 6692367337, need h(p) checked separately, which is trivial). For test runs at α ≥ 0.75 a floor of 10¹⁶ leaves **nothing** to compute (see `landscape.md`), so tests need a lower, configurable floor (e.g. 10⁸, small enough to verify h(p) directly below it).
+
+## 7. Which ω need a search (certified, 26/11/26)
+
+At α = 0.661 with floor 10¹⁶, **only ω = 9–16 need a search**. This is checked twice, independently:
+- **The C++ policy** (`hp --dry-run`) for ω = 2–8 and 17–25: the certified bound of the minimal support lies below its smallest p, so 0 supports are emitted. Above that, products exceed 2¹²⁶.
+- **`scratch/omega_closure.py`**, in exact arithmetic for every ω. Output: `scratch/omega_closure_a661.txt`.
+  - **Part 1, ω = 2–71.** It tests the minimal support at L = max(floor, p_ω# + 1) with every positional split (large ≤ 6). D and N are exact fractions, ⌊p^α⌋ is exact (the integer 1000th root of p^661), and π, ln 2, ln p and A(p₀) have safe rational bounds. Only ω = 9–16 are not proved.
+  - **Part 2, every ω ≥ 72.** The split with every prime but the last in the kernel (s₁ = 1, s₂ = 0) has N/D = 2^ω − 1. So (BP-h) at P = p_ω# + 1 follows from (1 − ε₁)(1 − P^−α)·T(ω) > A, where T(ω) = P^(α−½) / (2^ω ln P) and ε₁ = c₂P^(−1/4)/D.
+    - For ω ≥ Ω (q = the next prime, ln P ≥ 88): T(ω+1)/T(ω) ≥ q^(α−½)(1 − 1/P)^(α−½) / (2(1 + ln q / 88)) ≥ 1. This is because f(q) = (α − ½) ln q − ln 2 − ln(1 + ln q / 88) is increasing in q and f(q_(Ω+1)) > 0 (60-digit decimals).
+    - ε₁ and P^−α decrease with ω.
+    - So one exact check at Ω proves every ω ≥ Ω.
+    - **α = 0.661:** Ω = 72, f(367) = 0.193.
+    - **α = 0.660** (`scratch/omega_closure_a660.txt`): Ω = 74, f(379) = 0.192. There, **ω = 9–17 need a search**, one more than at 0.661.
+
+By domination and monotonicity in p (§3), the minimal support at L covers every support of that size. This needs no upper bound on p, and so none from McGown–Sorenson's p < 10²³³.
+
+## 8. Chen's Theorem 1.3 (the N₂ bound): a gap (26/11/26)
+
+Everything here relies on Theorem 1.3, N₂(H) ≤ √5 π H p^(−1/4), as do McGown–Sorenson's α = 0.661 and Chen's own α = 0.74. N₂(H) counts the n ≤ H that are p-th powers mod p², i.e. n^(p−1) ≡ 1 (mod p²). Reading the proof (pp. 391–393):
+
+1. **The constant.** The proof ends with (Σ I_λ²)^(1/4) ≤ (25π⁴H⁴/p)^(1/4) = √5 π H p^(−1/4). So Chen's constant is √5π. McGown–Sorenson's 5π is a misquote, but larger and so harmless. We keep 5π.
+2. **The first steps are fine but lossy.** Since Σ_j e_p(kλj) = p·[λ ≡ 0], the expression before (2.2) is exactly p^(−1/2)(p I₀)^(1/2). Chen bounds it by a second Cauchy–Schwarz, giving N₂ ≤ (Σ_λ I_λ²)^(1/4).
+3. **The key step is not justified, and as written it uses a false bound.**
+   - It claims Σ_λ I_λ² ≤ p(J₁ + ⋯ + J_H)². J_d counts solutions of x ≡ s₀y (mod p) with 1 ≤ x, y ≤ H and gcd(x, y) = d, "for any s₀".
+   - Lemma 2.3 (J₁ ≤ 30H²/p) is stated for H > √p. It is applied to J_d through boxes of side H/d for **every** d ≤ H, including d > H/√p, where its hypothesis fails.
+   - The resulting bound J₁ + ⋯ + J_H ≤ 5π²H²/p is **false for s₀ = 1**. There x ≡ y (mod p) with x, y ≤ H < p forces x = y, so J_d = 1 for every d and the sum is H. Meanwhile 5π²H²/p < H whenever H < p/(5π²), which is the case here (H ≈ p^0.661).
+   - In addition, the link between I_λ and the congruences x ≡ s₀y (mod p) is not explained. I_λ counts pairs whose discrete logarithms agree mod p, which is a mod p² condition: equivalently, Fermat quotients that differ by a fixed amount. That condition does not obviously reduce to x ≡ s₀y (mod p).
+4. **The repaired form is not established either.** `papers/h_p_prime_sieve_modifications.md` repairs the d-sum: for small boxes, coprime solutions are unique, so J_d ≤ 1 there. That gives N₂ ≤ p^(1/4)(5π²H²/p + H)^(1/2). But it keeps Chen's unexplained reduction from step 3, so it is **not** established either.
+5. **Effect if the repaired form were the right one.** It is much larger: at p = 10¹⁷, α = 0.65 it is about 11% of the main term, against 0.08%. At α = 0.661 with plain weights it would leave ω = 7–17 open, up to about 10^21.8 (`papers/h_p_prime_sieve_modifications.md`).
+
+**What this means.** Our α = 0.661 computation, like McGown–Sorenson's, is a proof only *conditional on Theorem 1.3*. To make it unconditional we need a correct explicit bound for #{n ≤ H : n^(p−1) ≡ 1 (mod p²)}, either from the literature on Fermat quotients or proved here, and then the search with that N₂, which the criterion code can take as an option. Heuristically N₂(H) ≈ H/p ≪ 1, so the true count is tiny and only the proof is missing.

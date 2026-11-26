@@ -103,7 +103,7 @@ inline UInt128 integer_sqrt(UInt128 n) { return dfscore::integer_root(n, 2); }
  * n^(1/k), so 2^s / r >= n^(-1/k). About 124/k - 1 bits of precision (r < 2^62).
  */
 inline Dyadic inverse_root_upper(UInt128 n, unsigned k) {
-    const int bits = 128 - std::countl_zero(n);
+    const int bits = 128 - dfscore::dyadic_detail::countl_zero_128(n);
     const unsigned s = bits >= 124 ? 0 : static_cast<unsigned>((124 - bits) / static_cast<int>(k));
     const UInt128 r = dfscore::integer_root(n << (k * s), k);
     return Dyadic(std::uint64_t{1} << s) / Dyadic(static_cast<std::uint64_t>(r));

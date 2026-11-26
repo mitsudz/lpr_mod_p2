@@ -1,4 +1,4 @@
-# The h(p) search: policy and dry run (M3)
+# The h(p) search: policy, dry run and full search (M3, M4)
 
 Code: `src/hp/policy.hpp` (`HpPolicy`, a `dfscore::SearchPolicy`), `src/hp/dry_run.hpp` (the leaf side of a dry run), `src/hp/main.cpp` (the `hp` binary, `make hp`). Tests: `tests/hp/test_policy.cpp`. The criterion itself is in `criterion.md` and `src/hp/criterion.hpp`.
 
@@ -100,3 +100,70 @@ Cross-checks:
 - An internal node costs about 100–250 µs: its thresholds, the `children_high` bisection and the 16-point leaf grid. A profile shows about 60% of that in the bit-by-bit certified log₂ (4 per certified test). Cutting `--leaf-grid` to 1 halves the time at ω = 15.
 - A leaf costs tens of ns plus candidate counting.
 - Low ω (9–12) is dominated by leaves, high ω (14–16) by internal nodes.
+
+## Full search (M4)
+
+Without `--dry-run`, `SearchEmit` (`src/hp/search.hpp`) enumerates the candidates p = Qd + 1 of each leaf with `for_each_smooth`, and `Verifier` (`src/hp/verify.hpp`) decides each one:
+
+1. **Trial division** by the primes 3–300 (`--trial-max`, default 300, `dfscore::TrialDivision`). A divisor proves p composite.
+2. **Euler base 2** (`PrimitiveRootSearch::euler_base_2`). 2^((p−1)/2) ≠ (2/p) proves p composite. When it equals −1, it also settles q = 2 for the primality proof.
+3. **g(p).** Try g = 2, 3, …, skipping perfect powers (if a^m is a primitive root, so is a). For each g:
+   - Jacobi (g/p) = 0 proves p composite, and (g/p) = 1 rules g out;
+   - g^((p−1)/q) = 1 for an odd q of the support rules g out;
+   - otherwise g^((p−1)/2) must be −1. If it is, g has order p − 1, which proves p prime (Lucas) and gives g = g(p), because the support is exactly the set of primes of p − 1. If it is not, Euler's criterion fails and p is composite.
+4. **h(p)** is the first primitive root mod p with g^(p−1) ≢ 1 (mod p²).
+5. **If no primitive root is found** (`--root-limit`, default 2¹⁶), a Miller–Rabin witness proves p composite; otherwise p is *unresolved*.
+
+**Every composite verdict is proven**, so a prime is never skipped. The check h(p) < p^α is h² < p, which suffices because α > ½. A prime with h² ≥ p is a *failure*. The run prints `RESULT: every candidate verified` and exits 0 only if there are 0 failures and 0 unresolved candidates.
+
+**Arithmetic widths.**
+
+| p | mod p | mod p² |
+|---|---|---|
+| < 2⁶³ | `Montgomery<1>` | `Montgomery<2>` |
+| < 2⁹⁵ | `Montgomery<2>` | `Montgomery<3>` |
+| beyond | `Montgomery<2>` | `Montgomery<4>` |
+
+**Tests** (`tests/hp/test_verify.cpp`):
+- `Montgomery<1/2/3>` against a reference made only of additions;
+- `TrialDivision` against plain division;
+- `jacobi` against Euler's criterion;
+- g and h against a naive order computation, on 300 random primes up to 2⁶² and on McGown–Sorenson's 40487 and 6692367337, where h ≠ g. Every Montgomery width gives the same answers;
+- 24 base-2 pseudoprimes are proven composite;
+- the full search at α = ¾, floor 10⁸, ω = 4, 5:
+  - every recorded verdict is right (`is_prime_u64` and the naive h);
+  - every prime whose support clearly fails at p is verified (an independent brute-force enumeration requires 196,707 primes at ω = 5, and none are missing);
+  - 1 and 8 threads give identical counters.
+
+### Results at α = 0.661 (8 threads, M2 laptop)
+
+| ω | candidates | composite (trial division / base 2 / other) | primes | largest h | time | dry-run time |
+|---|---|---|---|---|---|---|
+| 9 | 511,284,587 | 279,078,010 / 153,155,073 / 24 | 79,051,480 | 283 | 131 s | 10 s |
+| 14 | 109,842,145 | 53,354,810 / 40,051,139 / 2 | 16,436,194 | 381 | 80 s | 34 s |
+| 15 | 3,705,697 | — | 556,416 | 291 | 6 s | 3.5 s |
+| 16 | 18,395 | 8,022 / 7,600 / 0 | 2,773 | 137 | 0.2 s | 0.2 s |
+
+All four have 0 failures and 0 unresolved, and h(p) = g(p) for every prime.
+
+**Throughput** is about 1.9 µs per candidate per thread for p < 2⁶³ (ω = 9, one limb) and about 3.4 µs above (ω = 14, two limbs). ω = 10–12, where p < 2⁶³, hold 97% of the candidates, so the remaining α = 0.661 work (ω = 10–13, about 7.3·10¹⁰ candidates) is about 40 core-hours: roughly 5–6 h on this laptop.
+
+**Speed-ups since (M5)**, mostly ported from lpr:
+- the root search is now the core's `PrimitiveRootSearch`, with the lazy power tree built once per support and the cofactor 2d passed in;
+- an Euler base-2 pretest;
+- Jacobi with 64-bit steps;
+- one-word Montgomery fast paths and sliding-window powers;
+- the trial-division cut-off lowered to 300.
+
+On ω = 9, against the same 0x74cb… checksum and the same 79,051,480 primes:
+
+| Trial-division cut-off | Time |
+|---|---|
+| 300 | 122 s |
+| 600 | 124 s |
+| 1151 | 129 s |
+| 3000 | 140 s |
+
+The best ω = 9 time on a cool laptop is 114 s, against 131 s before the speed-ups.
+
+**Checkpoints and cluster runs:** `hp --checkpoint FILE [--resume FILE]`, with the generic core machinery (`core.md`, "Controlled runs"). The workflow, resources and the exact expected counts per ω are in `running.md`.

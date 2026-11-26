@@ -75,6 +75,16 @@ The analytic + arithmetic test (BP-h) of `criterion.md` §2, evaluated rigorousl
 
 ### M4. Candidates and verification
 
+**Status 26/11/26: done** (`docs/hp_search.md`, "Full search"). The pieces:
+- `src/core/arithmetic_kernel/montgomery.hpp` (`Montgomery<N>`) and `trial_division.hpp` (ported from lpr);
+- `src/hp/verify.hpp`: trial division, base-2 Fermat, then g(p) by Jacobi and g^((p−1)/q). Finding g proves p prime (Lucas), and every composite verdict is proven. h(p) comes from g^(p−1) mod p²;
+- `src/hp/search.hpp`: candidates p = Qd + 1 per leaf, and the counters;
+- `hp` without `--dry-run`.
+
+The check against p^α is h² < p, which suffices because α > ½. Tests (`tests/hp/test_verify.cpp`): every part against an independent reference, and the whole pipeline at α = ¾, floor 10⁸, against a brute-force enumeration with naive h(p).
+
+At α = 0.661, **ω = 9, 14, 15 and 16 are verified** (0 failures, 0 unresolved). Throughput on 8 threads of an M2 is about 1.9 µs per candidate per thread for p < 2⁶³ (ω = 9) and 3.4 µs above (ω = 14). So ω = 10–13 (7.3·10¹⁰ candidates) would take about 5–6 h on this laptop. Running them is M5.
+
 1. Enumerate the S-smooth d ≤ d_max for each leaf (a recursion over the support), giving p = Qd + 1 in [max(floor, Q + 1), p*].
 2. Filters (port from lpr into `src/core/arithmetic_kernel/` or the problem directory):
    - trial division (folded chunk remainders + Granlund–Montgomery);
@@ -88,14 +98,35 @@ The analytic + arithmetic test (BP-h) of `criterion.md` §2, evaluated rigorousl
 
 ### M5. Running at scale
 
-1. Checkpoint files and a progress monitor / log, in `src/core/misc_tooling/`. They are built on `Scheduler::pause` / `remaining_tasks` and `CounterSet::for_each_field`.
-2. Slurm templates. MPI (`src/core/mpi_kernel/`) only if a single node is too slow for some ω.
-3. Run α = 0.661 for ω = 9–16. Success means every run completes with 0 failures and 0 unresolved, and the summaries agree across thread counts and checkpoint segments.
-4. Then α = 0.660 (the same ω range, p* up 0.1–0.75 decades). Then explore how far α can go.
+**Status 26/11/26: ready to run** (`docs/running.md`). Done:
+- **Checkpoints and controlled runs in the core** (`misc_tooling/checkpoint.hpp`, `parallelism_kernel/run_control.hpp`, `Scheduler::abandon`): periodic checkpoints, a clean stop on SIGTERM / SIGINT / SIGUSR1, resuming in any mode or thread count, and a fingerprint check including the commit.
+- **The `hp` options** `--checkpoint`, `--resume` and `--progress`.
+- **Slurm scripts** (`scripts/submit.sh`, `scripts/slurm/hp.slurm`, `scripts/slurm/build_hp.sh`): export a fixed commit, build on the node, checkpoint and requeue.
+- **Speed-ups ported from lpr:**
+  - the lazy power tree;
+  - an Euler base-2 pretest;
+  - the Jacobi filter with 64-bit steps;
+  - perfect powers skipped;
+  - trial division with its cut-off re-tuned to 300 (lower is faster now that each Fermat-type test is cheap);
+  - the power-tree cofactor 2d passed in instead of divided out;
+  - one-word Montgomery fast paths;
+  - sliding-window powers.
+
+  The ω = 9 search went from 131 s to about 114 s on 8 threads. The rest of the time is inherent: about 10 short powers per prime and a two-word power for the mod p² test.
+- **Tests:**
+  - `test_checkpoint`: format, refusals, periodic checkpoints, and 6 random interrupt chains (48 runs), all exact;
+  - `make test-hp-checkpoint`: interrupt chains of the real binary with SIGTERM / SIGINT / SIGUSR1, 8 chains exact, plus 5 refusals;
+  - a local Slurm simulation (fake `srun` / `scontrol`): an interrupted job requeued and resumed, with the exact final checksum.
+
+Remaining:
+
+1. MPI (`src/core/mpi_kernel/`) only if a single node is too slow for some ω; it looks unnecessary (`running.md`: about 50 core-hours in all).
+2. Run α = 0.661 for ω = 9–16. Success means every run completes with 0 failures and 0 unresolved, and the summaries agree across thread counts and checkpoint segments.
+3. Then α = 0.660 (the same ω range, p* up 0.1–0.75 decades). Then explore how far α can go.
 
 ## Open questions
 
-- Chen Theorem 1.3: is √5π correct? This is only a small gain (≤ 0.02 decades), so it is low priority.
+- **Chen Theorem 1.3 (decisive, 26/11/26):** the proof has a gap (`criterion.md` §8). Lemma 2.3 is applied outside its hypothesis; the bound it yields is false for s₀ = 1; and the reduction from I_λ to congruences mod p is unexplained. So α = 0.661, ours and McGown–Sorenson's, is conditional on Theorem 1.3 until we have a correct explicit bound on #{n ≤ H : n^(p−1) ≡ 1 (mod p²)}. (√5π is Chen's own constant; 5π is a misquote but safe.)
 - Is the positional split always optimal for (BP-h), in particular the boundary between sieving and large primes (`criterion.md` §3)? Soundness does not depend on it, only pruning strength.
 - Rigorous write-up of the monotonicity argument of `criterion.md` §3, including the c₂p^{−1/4} term and H = ⌊p^α⌋.
-- Whether ω ≤ 8 and ω ≥ 17 close without search at α = 0.660 and below; this needs a rigorous version of `scratch/landscape.py`.
+- Which ω need a search is now certified (`criterion.md` §7, `scratch/omega_closure.py`): ω = 9–16 at α = 0.661, and ω = 9–17 at α = 0.660. For another α, run `python3 scratch/omega_closure.py N/D`.
