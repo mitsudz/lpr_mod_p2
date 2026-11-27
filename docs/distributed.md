@@ -9,9 +9,9 @@ src/core/distribution_kernel/
   message.hpp          what ranks send each other (text wire format)
   transport.hpp        the Transport interface; InProcessTransport for tests
   strategies.hpp       how ranks find work and detect the end: coordinator, stealing
-  distributed_run.hpp  the driver each rank runs
+  distributed_run.hpp  the driver each rank runs, with coordinated checkpoints
 src/core/parallelism_kernel/scheduler.hpp   the external endpoint (below)
-src/core/mpi_kernel/                        MpiTransport (next)
+src/core/mpi_kernel/mpi_transport.hpp       MpiTransport: the only file that includes <mpi.h>
 ```
 
 ## 0. The one idea underneath: work is a value
@@ -84,7 +84,14 @@ Counters travel as the values of every field (`for_each_field`). So the protocol
 
 Both protocols' correctness arguments use exactly that guarantee and nothing more.
 
-**`InProcessTransport`** runs every rank as a thread of one process. It can delay each message by a random time while keeping each pair in order. That's how the protocols are tested thoroughly, under ThreadSanitizer, without MPI. `MpiTransport` (next step) will be the only code that includes `<mpi.h>`.
+**`InProcessTransport`** runs every rank as a thread of one process. It can delay each message by a random time while keeping each pair in order. That's how the protocols are tested thoroughly, under ThreadSanitizer, without MPI.
+
+**`MpiTransport`** (`mpi_kernel/mpi_transport.hpp`) is the only code that includes `<mpi.h>`:
+- Only the driver thread calls MPI, so `MPI_THREAD_FUNNELED` is enough.
+- `send` is `MPI_Isend`, with the buffer kept until `MPI_Test` reports it done; a message to the rank itself goes through a local queue.
+- `poll` is `MPI_Iprobe(ANY_SOURCE)` followed by `MPI_Recv`. MPI's non-overtaking rule is exactly the per-pair order the protocols assume.
+- Each transport works on its own duplicate of the communicator, so leftovers of one run (a late request) can't reach the next.
+- `finish()`, called on every rank at the end, completes its sends while still receiving (a large message only completes once its receiver takes it), then waits at a non-blocking barrier. So no rank finalises MPI while another is still sending to it.
 
 ## 5. The driver (`distributed_run.hpp`)
 
@@ -134,7 +141,41 @@ Every rank behaves alike. A node short of work sends `STEAL_REQUEST` to a random
 
 **Trade-off:** no central bottleneck, and requests spread evenly. The cost is the token traffic, a few rounds at the end, and a harder correctness argument. That argument is what makes this the more instructive of the two.
 
-## 8. Tests so far
+## 8. Coordinated checkpoints
+
+**Goal:** one ordinary checkpoint of the whole search, taken while it runs on many ranks, and resumable on any number of ranks, or on one node without MPI.
+
+**The difficulty** is tasks in transit: a task sent by one rank before it paused can arrive at another after that one paused. Neither rank's remaining tasks include it, so a naive snapshot loses it.
+
+**The protocol** (the driver's, in `distributed_run.hpp`; strategies take no part except two small hooks):
+1. Rank 0 sends PAUSE to every rank, itself included: every `checkpoint_interval`, or when any rank reports a stop signal.
+2. On PAUSE, a rank stops running its strategy, pauses its scheduler and answers PAUSED with:
+   - its remaining tasks, plus any its strategy holds outside the scheduler (the coordinator's pool: `held_tasks()`);
+   - its counters;
+   - for every peer, how many tasks it has sent to it and received from it.
+
+   From then on it sends nothing, and keeps every message that arrives for after the collection.
+3. Every message carries its sender's **epoch** (collections finished). A paused rank that receives a message of its own epoch knows it was sent before the sender paused, so its tasks are in transit at the cut. It copies them to rank 0 (LATE). A message of the next epoch was sent after the sender resumed, and is simply kept.
+4. Rank 0 knows from the counts exactly how many tasks are in transit (the sum over pairs of sent − received), and waits for that many LATE tasks. Pairs keep their order, so every one arrives.
+5. Rank 0 then holds every region exactly once. It checks they're disjoint, saves the state, and sends RESUME (each rank delivers the messages it kept, in order, and carries on) or, after a signal, EXIT.
+
+**Why it's a consistent cut:** no rank sends anything between its pause and its resume, so every task is either in some rank's remaining tasks or in transit, and the in-transit ones are caught by step 3. A rank's counters at its pause cover exactly the work done before its remaining tasks.
+
+**Stopping and collecting must not overlap.** A rank that has stopped never answers PAUSE, and a paused rank keeps a STOP for after the collection. So:
+- rank 0 never starts a collection once it has decided to stop (`stop_decided()`);
+- once rank 0 has sent PAUSE, it stops stepping its strategy at once, not only when its own PAUSE comes back through the transport. Otherwise it could decide STOP in that window. (ASan's slower timing found this: about 1 run in 5 hung before the fix, and 0 in 20 after it.)
+
+**Hooks:** `held_tasks()` and `stop_decided()`.
+
+**Tested by** `test_distributed`, under random message latency:
+- collections every 2 or 7 ms on 2–5 ranks with both strategies, over 100 states per strategy, with tasks caught in transit;
+- states resumed on 1 and on 3 ranks, every one exact;
+- stop signals ending a run at a collection, then resumed, exact;
+- ThreadSanitizer clean (over 3,800 collections).
+
+`tests/mpi/checkpoint_chain_mpi.sh` does the same with the real `hp_mpi` under `mpirun`. It interrupts with SIGUSR1 and resumes with a random number of ranks, a random strategy, or plain `hp`.
+
+## 9. Tests so far
 
 | Test | What it checks |
 |---|---|
@@ -143,9 +184,13 @@ Every rank behaves alike. A node short of work sends `STEAL_REQUEST` to a random
 | `test_endpoint` | 2–4 schedulers plus a mediator: exact; pause consistency including uncollected donations; TSan clean |
 | `test_distributed` | both strategies, 1–5 ranks, 1–3 workers each, with and without random latency: exact; start counters added; TSan clean |
 | `test_hp_distributed` | the real h(p) search through both strategies on 2–4 ranks: exact |
+| `test_mpi_transport` (mpirun, 2–4 ranks) | 10⁴ messages per pair, up to 20 KB (eager and rendezvous), complete and in order; consecutive transports isolated |
+| `test_mpi_distributed` (mpirun, 2–4 ranks) | the toy search and the h(p) search over MPI, both strategies, 1–3 workers: exact |
+| `checkpoint_chain_mpi.sh` | `hp_mpi` interrupted and resumed across rank counts, strategies and plain `hp`: final summary equals one run |
 
-## 9. Next
+## 10. Next
 
-- **Coordinated checkpoints across ranks** for both strategies (D4). Every rank pauses at a consistent cut, its remaining tasks are gathered with any tasks in flight, and they're written as one ordinary checkpoint, resumable with any number of ranks or with none.
-- **`MpiTransport`** plus an `hp` MPI binary and Slurm script (D5): local `mpirun` first, then 2–4 Friday nodes.
+- **Friday:** ω = 11 with `hp_mpi` on 4 `smp` nodes, both strategies, compared bit for bit with the single-node run (`scripts/slurm/hp_mpi.slurm`).
 - **An optional `estimated_work` hook on the policy,** so both strategies, and shard dealing, can prefer to move large subtrees.
+
+Note on local timing: the Open MPI in `/usr/local` on the development Mac is an x86-64 build, so `hp_mpi` there runs under Rosetta, about 3.6× slower than the native `hp`. Local MPI runs check correctness only.

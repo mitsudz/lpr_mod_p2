@@ -98,6 +98,15 @@ Every ω = 9–16 has been searched. Each run printed `RESULT: every candidate v
 
 Below 10¹⁶, McGown–Sorenson's computation covers every p (`papers.md`). ω ≤ 8 and ω ≥ 17 need no search at α = 0.661, certified in `criterion.md` §7.
 
+## Multi-node runs (`hp_mpi`)
+
+`make hp-mpi` builds `build/release/hp_mpi` (needs `mpicxx`). It takes every `hp` option, plus:
+- `--mpi`: one search across every MPI rank (one rank per node), `--threads` workers on each;
+- `--strategy coordinator|stealing` (`docs/distributed.md` §6–7);
+- `--checkpoint` / `--resume`: rank 0 collects a consistent state of all ranks and writes an ordinary checkpoint, which resumes with any number of ranks, or with plain `hp`.
+
+On Friday: `HP_JOB=scripts/slurm/hp_mpi.slurm scripts/submit.sh -a "--omega 11 --alpha 0.661" -- --nodes=4 --cpus-per-task=16`, with `HP_MPI_MODULE` set if Open MPI comes from a module. The job starts the ranks with `srun`; set `HP_LAUNCH=mpirun` if the cluster's MPI isn't built with Slurm support.
+
 ## Exit codes (`hp`, and the job's last line)
 
 | Code | Meaning | What to do |

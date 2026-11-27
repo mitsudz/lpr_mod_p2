@@ -16,6 +16,7 @@
 
 #include <chrono>
 #include <cstdio>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -35,7 +36,8 @@ struct Run {
 
 Run run_ranks(const toy::ProductTuples& policy, const PrimeSource& source, StrategyKind kind,
               const std::vector<unsigned>& workers, std::chrono::microseconds max_latency, std::uint64_t seed,
-              const CoreCounters& start_core = {}, const toy::Counters& start_problem = {}) {
+              const CoreCounters& start_core = {}, const toy::Counters& start_problem = {},
+              const DistributedControl<toy::Counters>& control = {}, std::vector<Task> initial_tasks = {}) {
     const int n = static_cast<int>(workers.size());
     InProcessNetwork network(n, std::chrono::microseconds(0), max_latency, seed);
     std::vector<DistributedResult<toy::Counters>> results(static_cast<std::size_t>(n));
@@ -50,9 +52,13 @@ Run run_ranks(const toy::ProductTuples& policy, const PrimeSource& source, Strat
             options.strategy_options.seed = seed;
             options.poll_interval = std::chrono::microseconds(50);
             std::vector<Task> initial;
-            if (r == 0) initial.push_back(DfsStack<toy::ProductTuples>::root_task(policy));
+            if (r == 0) {
+                if (initial_tasks.empty()) initial.push_back(DfsStack<toy::ProductTuples>::root_task(policy));
+                else initial = initial_tasks;
+            }
             results[static_cast<std::size_t>(r)] = run_distributed(policy, source, transport, initial, options,
-                                                                   collector_factory(), start_core, start_problem);
+                                                                   collector_factory(), start_core, start_problem,
+                                                                   control);
         });
     }
     for (auto& t : ranks) t.join();
@@ -65,10 +71,11 @@ Run run_ranks(const toy::ProductTuples& policy, const PrimeSource& source, Strat
 
 void check_messages() {
     Message m{TASKS, 7, UINT64_MAX, 3, {Task{0, UNBOUNDED, 2, {2, 7, 11}}, Task{1, 1000, 1, {2, 13}}}, {1, 2, 3, UINT64_MAX}};
+    m.epoch = 5;
     const auto back = decode(encode(m));
     CHECK(back.has_value());
     if (back) {
-        CHECK(back->kind == m.kind && back->a == m.a && back->b == m.b && back->c == m.c);
+        CHECK(back->kind == m.kind && back->a == m.a && back->b == m.b && back->c == m.c && back->epoch == 5);
         CHECK(back->tasks == m.tasks && back->values == m.values);
     }
     CHECK(decode(encode(Message{STOP})).has_value());
@@ -81,6 +88,98 @@ void check_messages() {
     toy::Counters problem2;
     CHECK(decode_counters(encode_counters(core, problem), core2, problem2));
     CHECK(core2.same_search_as(core) && problem2 == problem);
+}
+
+bool exact(const Run& run, const CoreCounters& reference_core, const toy::Counters& reference) {
+    return run.rank0.core.same_search_as(reference_core) && run.rank0.problem == reference;
+}
+
+/*
+ * Coordinated checkpoints: collections every few milliseconds while the search
+ * runs (with message latency, so tasks are in transit at the cuts). The run's
+ * result stays exact; every collected state, resumed on 1 and on 3 ranks, gives
+ * exactly the whole search; a stop signal ends the run at a collection whose
+ * state, resumed, again gives the whole search.
+ */
+void check_collections(const toy::ProductTuples& policy, const PrimeSource& source, StrategyKind kind,
+                       const CoreCounters& reference_core, const toy::Counters& reference, std::uint64_t seed) {
+    const char* name = kind == StrategyKind::Coordinator ? "coordinator" : "stealing";
+    std::mutex mutex;
+    std::vector<CollectedState<toy::Counters>> states;
+    DistributedControl<toy::Counters> control;
+    control.save = [&](const CollectedState<toy::Counters>& s, std::string&) {
+        std::lock_guard<std::mutex> lock(mutex);
+        states.push_back(s);
+        return true;
+    };
+    std::size_t resumed = 0, resumed_exact = 0, collections = 0;
+    std::uint64_t late = 0;
+    for (const std::vector<unsigned>& workers : {std::vector<unsigned>{2, 1}, {1, 2, 1}, {1, 1, 2, 1, 1}}) {
+        for (int interval_ms : {2, 7}) {
+            states.clear();
+            control.checkpoint_interval = std::chrono::milliseconds(interval_ms);
+            const Run run = run_ranks(policy, source, kind, workers, std::chrono::microseconds(400), seed++, {}, {},
+                                      control);
+            CHECK(exact(run, reference_core, reference));
+            CHECK(run.rank0.status == RunStatus::Complete);
+            CHECK(!states.empty() && states.back().complete && states.back().tasks.empty());
+            CHECK(run.rank0.collections == states.size());
+            collections += states.size();
+            // Resume a few of the states (first, middle, last before the end) on 1 and 3 ranks
+            std::vector<std::size_t> picks;
+            if (states.size() >= 2) picks = {0, (states.size() - 1) / 2, states.size() - 2};
+            for (std::size_t k : picks) {
+                const auto& s = states[k];
+                CHECK(!s.complete);
+                for (const std::vector<unsigned>& again : {std::vector<unsigned>{2}, {1, 2, 1}}) {
+                    if (s.tasks.empty()) continue;
+                    const Run r = run_ranks(policy, source, kind, again, std::chrono::microseconds(0), seed++, s.core,
+                                            s.problem, {}, s.tasks);
+                    ++resumed;
+                    if (exact(r, reference_core, reference)) ++resumed_exact;
+                }
+            }
+            late += run.rank0.late_tasks;
+            for (const auto& w : run.rank0.warnings) std::printf("  warning: %s\n", w.c_str());
+        }
+    }
+    CHECK(resumed > 0 && resumed_exact == resumed);
+    CHECK(late > 0); // The cuts did catch tasks in transit
+    std::printf("  %-11s collections: %zu states saved during runs (%llu tasks in transit at the cuts), "
+                "%zu resumed on 1 or 3 ranks: %zu exact\n",
+                name, collections, (unsigned long long)late, resumed, resumed_exact);
+
+    // A stop signal: the run ends at a collection, which resumes to the whole search
+    std::size_t interrupted = 0, interrupted_exact = 0;
+    for (const std::vector<unsigned>& workers : {std::vector<unsigned>{1, 1}, {2, 1, 1}}) {
+        for (int delay_ms : {5, 40}) {
+            states.clear();
+            control.checkpoint_interval = std::chrono::milliseconds(0);
+            stop_signals::reset();
+            std::thread signaller([delay_ms]() {
+                std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
+                stop_signals::request();
+            });
+            const Run run = run_ranks(policy, source, kind, workers, std::chrono::microseconds(300), seed++, {}, {},
+                                      control);
+            signaller.join();
+            stop_signals::reset();
+            if (run.rank0.status == RunStatus::Complete) { // Finished before the signal took effect
+                CHECK(exact(run, reference_core, reference));
+                continue;
+            }
+            ++interrupted;
+            CHECK(run.rank0.status == RunStatus::Interrupted);
+            CHECK(states.size() == 1 && !states[0].complete);
+            if (states.size() != 1) continue;
+            const Run r = run_ranks(policy, source, kind, {1, 2}, std::chrono::microseconds(0), seed++, states[0].core,
+                                    states[0].problem, {}, states[0].tasks);
+            if (exact(r, reference_core, reference)) ++interrupted_exact;
+        }
+    }
+    CHECK(interrupted > 0 && interrupted_exact == interrupted);
+    std::printf("  %-11s stop signal: %zu runs interrupted at a collection, %zu resumed exactly\n", name, interrupted,
+                interrupted_exact);
 }
 
 } // namespace
@@ -125,6 +224,9 @@ int main() {
         }
         CHECK(exact);
         CHECK(moved);
+
+        check_collections(policy, source, kind, reference_core, reference, seed);
+        seed += 100;
 
         // Start counters are added on rank 0 (resuming)
         CoreCounters start;

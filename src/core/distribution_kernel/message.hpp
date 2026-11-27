@@ -5,7 +5,7 @@
  * integers (for statistics). The wire format is text, so a message can be
  * printed or logged as it is:
  *
- *     <kind> <a> <b> <c> <number of tasks> <number of values>\n
+ *     <kind> <a> <b> <c> <epoch> <number of tasks> <number of values>\n
  *     <one task per line, task.hpp's to_text>\n ...
  *     <values separated by spaces>\n
  *
@@ -13,7 +13,10 @@
  * problem's CounterSet, in for_each_field order (encode_counters /
  * decode_counters), so this layer never needs to know a problem's counters.
  *
- * Only the strategies (strategies.hpp) give the kinds and fields a meaning.
+ * Only the strategies (strategies.hpp) give the kinds and fields a meaning,
+ * except `epoch`, which the driver (distributed_run.hpp) sets on every message
+ * it sends: the number of checkpoint collections the sender had finished. It
+ * tells a paused rank whether a message was sent before the collection's cut.
  **/
 
 #pragma once
@@ -34,6 +37,7 @@ namespace dfscore {
 struct Message {
     std::uint32_t kind = 0;
     std::uint64_t a = 0, b = 0, c = 0;
+    std::uint64_t epoch = 0;
     std::vector<Task> tasks;
     std::vector<std::uint64_t> values;
 
@@ -45,7 +49,8 @@ struct Message {
 
 inline std::string encode(const Message& m) {
     std::ostringstream out;
-    out << m.kind << ' ' << m.a << ' ' << m.b << ' ' << m.c << ' ' << m.tasks.size() << ' ' << m.values.size() << '\n';
+    out << m.kind << ' ' << m.a << ' ' << m.b << ' ' << m.c << ' ' << m.epoch << ' ' << m.tasks.size() << ' '
+        << m.values.size() << '\n';
     for (const Task& t : m.tasks) out << to_text(t) << '\n';
     for (std::size_t i = 0; i < m.values.size(); ++i) out << (i ? " " : "") << m.values[i];
     out << '\n';
@@ -60,7 +65,7 @@ inline std::optional<Message> decode(std::string_view bytes) {
     if (!std::getline(in, line)) return std::nullopt;
     {
         std::istringstream header(line);
-        if (!(header >> m.kind >> m.a >> m.b >> m.c >> tasks >> values)) return std::nullopt;
+        if (!(header >> m.kind >> m.a >> m.b >> m.c >> m.epoch >> tasks >> values)) return std::nullopt;
     }
     for (std::size_t i = 0; i < tasks; ++i) {
         Task t;

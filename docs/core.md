@@ -13,6 +13,7 @@ It provides a domination-pruned depth-first search over increasing tuples of pri
 | `dfs.hpp` | `DfsStack<P>` (`run_region`, `restore`, `task`, `load`, `sibling_fate`), `Region`, `run_single`, `run_tasks` |
 | `modified_sieve.hpp` | `SieveNumber` concept, `SplitShape`, `SplitWindow`, `UnknownLarge`, `SplitStrategy` (fixed / window / local), `SplitEvaluator`, `choose_split`, `for_each_positional_split`, `sieve_threshold` |
 | `arithmetic_kernel/dyadic.hpp` | `Dyadic` (certified integer-only interval arithmetic), `log2_of_integer`, `log2`, `pi_bounds`, `ln2_bounds`, `integer_root` |
+| `arithmetic_kernel/det_math.hpp` | `det::log`, `det::log2`, `det::exp2`, `det::pow` in double, from IEEE basic operations only, so they give the same bits on every machine (for doubles that steer a search) |
 | `arithmetic_kernel/montgomery.hpp` | `Montgomery<N>`: fixed-width Montgomery arithmetic mod an odd n < 2^(64N) (CIOS; canonical values; setup without division; `from_small`, `power`, `power_of_two`) |
 | `arithmetic_kernel/trial_division.hpp` | `TrialDivision`: trial division of up to 3-limb integers by every prime in a range (Granlund–Montgomery test, chunk remainders by folding; ported from lpr) |
 | `arithmetic_kernel/primitive_root.hpp` | `PrimitiveRootSearch` (least primitive root mod n with a known factorisation of n − 1, with a Lucas primality proof; lazy power tree; `euler_base_2` pretest; Miller–Rabin witness), `OddPrimeTree`, `jacobi`, `jacobi_small`, `mod_small` |
@@ -189,6 +190,17 @@ Costs on an M2 (release build):
 Dividing by an exact integer (a prime) has a fast path. Dividing by a general interval uses a 192-bit long division and is much slower, so avoid it in hot paths. The intended pattern is to screen in `double` and certify only decisions.
 
 Tests check every operation's result against exact rationals (`tests/core/exact_rational.hpp`). Floating-point references cannot check 2⁻⁶⁴ intervals: `long double` has only 53 bits on Apple silicon. `log2`, π and ln 2 are checked against 80-digit references (`scratch/dyadic_reference.py`).
+
+## Deterministic doubles (`arithmetic_kernel/det_math.hpp`)
+
+**Why it exists.** When doubles only *steer* a search, for example choosing which point a certified test is tried at, every result stays correct, but two machines whose doubles differ in the last bit certify different points, so they visit or check slightly different things. The C library's `log`/`exp`/`pow` are only accurate to about 1 ulp, and glibc picks FMA or non-FMA code at run time, so this does happen across CPUs. (The sharded ω = 11 run was one candidate short of the single-node run for exactly this reason.)
+
+**What it guarantees.** `det::log`, `det::log2`, `det::exp2` and `det::pow` use only operations IEEE-754 defines exactly (+ − × ÷, `frexp`, `ldexp`, `floor`), in a fixed order with one operation per statement. They give the same bits on every IEEE-754 machine, provided nothing fuses a multiply and an add: the build uses `-ffp-contract=off`, so the code that *uses* the results doesn't fuse either. Accuracy is within 3 ulp (pow: about 1.3 ulp per unit of |y log₂ x|).
+
+**How it's checked.**
+- `test_det_math` compares against the C library on 10⁶ random inputs.
+- It also checks a golden table of exact output bits. A build that fuses multiply-adds (e.g. `-ffp-contract=fast`) fails it, so a differing machine is caught at build time, including in `scripts/slurm/build_hp.sh`, which runs the tests first.
+- `make test` also greps the search path for C-library `log`/`exp`/`pow`.
 
 ## Not yet in the core
 

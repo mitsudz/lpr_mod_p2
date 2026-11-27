@@ -201,8 +201,9 @@ private:
         thread_local dfscore::SplitEvaluator<double> screen;
         thread_local dfscore::SplitEvaluator<Dyadic> certify;
         screen.reset(values);
+        const auto at = screening_.at(p);
         const auto best = dfscore::choose_split(screen, strategy(seed), [&](const dfscore::SplitValues<double>& v) {
-            return -screening_.margin(v, p);
+            return -ScreeningCriterion::ratio(v, at);
         });
         if (!best) return std::nullopt;
         certify.reset(values);
@@ -235,11 +236,11 @@ private:
         if (product >= node.bound) return true;
         thread_local dfscore::SplitEvaluator<double> screen;
         screen.reset(values);
-        const double p = to_double(lowest_p(product));
+        const auto at = screening_.at(to_double(lowest_p(product)));
         const auto best = dfscore::choose_split(screen, strategy(node.shape), [&](const dfscore::SplitValues<double>& v) {
-            return -screening_.margin(v, p);
+            return -ScreeningCriterion::ratio(v, at);
         });
-        return best && screening_.margin(*best, p) > 0;
+        return best && screening_.margin(*best, at) > 0;
     }
 
     bool certified_covered(const Node& node, std::size_t count, std::uint64_t r) const {
@@ -305,7 +306,7 @@ private:
         node.grid_size = 0;
         if (first >= end) return;
         const std::size_t points = config_.leaf_grid;
-        const double ratio = std::pow(double(end) / double(first), 1.0 / double(points));
+        const double ratio = det::pow(double(end) / double(first), 1.0 / double(points));
         thread_local std::vector<std::uint64_t> values;
         double position = double(first);
         std::uint64_t previous = 0;

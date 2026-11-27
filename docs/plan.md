@@ -145,7 +145,7 @@ Decided 27/11/26. The h(p) search is a test problem here: the goal is a reusable
    - `InProcessTransport`: threads plus queues, so the whole protocol is tested in one process, under TSan, with no MPI;
    - `mpi_kernel/MpiTransport`: the only file that includes `<mpi.h>`.
 
-**Status 27/11/26:** D2, D1 and D3 + D3b are done and tested (`docs/distributed.md`, §8). Next is D4, then D5.
+**Status 27/11/26:** D1–D5 are done and tested locally (`docs/distributed.md`): coordinated checkpoints (D4), `MpiTransport`, `hp_mpi` and `scripts/slurm/hp_mpi.slurm` (D5). Screening is now deterministic across machines (`core/arithmetic_kernel/det_math.hpp`, `-ffp-contract=off`; timed: no slowdown, ω = 14 dry run 3% faster). Next: the 4-node ω = 11 check on Friday, then the `estimated_work` hook, then α = 0.660.
 
 **Milestones:**
 

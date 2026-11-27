@@ -40,6 +40,7 @@
 
 #pragma once
 
+#include "core/arithmetic_kernel/det_math.hpp"
 #include "core/arithmetic_kernel/dyadic.hpp"
 #include "core/modified_sieve.hpp"
 
@@ -52,6 +53,7 @@
 
 namespace hp {
 
+namespace det = dfscore::det;
 using dfscore::Dyadic;
 using dfscore::SplitValues;
 using UInt128 = dfscore::dyadic_detail::uint128;
@@ -199,36 +201,98 @@ private:
     unsigned eighths_in_alpha_ = 4;
 };
 
-// The same formula (with the same bounding terms) in double, for screening only
+// The same formula (with the same bounding terms) in double, for screening only.
+// Uses det_math (not the C library) so every machine screens identically, and so
+// certifies the same points: runs agree bit for bit across CPUs and compilers.
 class ScreeningCriterion {
 public:
     explicit ScreeningCriterion(const CriterionConfig& config) : alpha_(config.alpha.value()) {
         const double p0 = std::ldexp(double(config.floor >> 64), 64) + double(std::uint64_t(config.floor));
         const double root = std::sqrt(p0);
-        log2_A_ = std::log2(1 / (2 * std::numbers::pi) + 0.8204 / root + 1.0285 / (root * std::log(p0)));
+        log2_A_ = det::log2(1 / (2 * std::numbers::pi) + 0.8204 / root + 1.0285 / (root * det::log(p0)));
     }
 
-    // log2(left side) - log2(right side) at p; positive means (BP-h) holds (approximately)
-    double margin(const SplitValues<double>& split, double p) const {
-        const double effective_D = split.D - 5 * std::numbers::pi * std::pow(p, -0.25);
+    /*
+     * The terms that depend on p alone, computed once per p (choosing a split
+     * compares many shapes at one p):
+     *   margin = log2((D - pi_term) / N) + constant, with
+     *   pi_term  = 5 pi p^(-1/4),
+     *   constant = alpha log2 p - 3 p^(-alpha) - log2 A - (1/2) log2 p - log2(ln p).
+     */
+    struct AtP {
+        double pi_term;
+        double constant;
+    };
+    AtP at_log2(double log2_p) const {
+        const double quarter = -0.25 * log2_p;
+        const double pi_term = 5 * std::numbers::pi * det::exp2(quarter);
+        const double minus_alpha = -alpha_ * log2_p;
+        const double small = 3 * det::exp2(minus_alpha);
+        const double ln_p = log2_p * det::LN2;
+        const double constant = alpha_ * log2_p - small - log2_A_ - log2_p / 2 - det::log2(ln_p);
+        return {pi_term, constant};
+    }
+    AtP at(double p) const { return at_log2(det::log2(p)); }
+
+    // (D - pi_term) / N, or -inf if not positive: margin is increasing in it, so
+    // shapes can be compared on it without logarithms
+    static double ratio(const SplitValues<double>& split, const AtP& at) {
+        const double effective_D = split.D - at.pi_term;
         if (effective_D <= 0 || split.N <= 0) return -INFINITY;
-        const double log2_p = std::log2(p);
-        const double left = std::log2(effective_D) + alpha_ * log2_p - 3 * std::pow(p, -alpha_);
-        const double right = std::log2(split.N) + log2_A_ + log2_p / 2 + std::log2(std::log(p));
-        return left - right;
+        return effective_D / split.N;
     }
 
-    // Approximate largest p in [low, high] with margin <= 0 (low - 1 if none, high if all)
+    // log2(left side) - log2(right side); positive means (BP-h) holds (approximately)
+    double margin(const SplitValues<double>& split, const AtP& at) const {
+        const double r = ratio(split, at);
+        if (r == -INFINITY) return -INFINITY;
+        return det::log2(r) + at.constant;
+    }
+    double margin(const SplitValues<double>& split, double p) const { return margin(split, at(p)); }
+
+    /*
+     * Approximate largest p in [low, high] with margin <= 0 (low - 1 if none, high
+     * if all). Works on x = log2 p, where the margin is smooth, so a safeguarded
+     * regula falsi (the Illinois variant) needs about 8 evaluations where
+     * bisection needs about 50: margin(a) <= 0 < margin(b) throughout; a step
+     * that falls outside (a, b), meets an infinite margin, or fails to halve the
+     * interval twice running is replaced by a bisection step.
+     */
     double last_uncovered(const SplitValues<double>& split, double low, double high) const {
         if (margin(split, low) > 0) return low - 1;
         if (margin(split, high) <= 0) return high;
-        double a = std::log2(low), b = std::log2(high); // margin(2^a) <= 0 < margin(2^b)
-        for (int i = 0; i < 100 && b - a > 1e-15 * b; ++i) {
-            const double m = (a + b) / 2;
-            if (margin(split, std::exp2(m)) > 0) b = m;
-            else a = m;
+        double a = det::log2(low), b = det::log2(high);
+        double ga = margin(split, at_log2(a)), gb = margin(split, at_log2(b));
+        int side = 0, slow = 0; // side: which end moved last (-1 a, +1 b)
+        for (int i = 0; i < 200; ++i) {
+            const double width = b - a;
+            if (!(width > 1e-15 * b)) break;
+            double x;
+            const bool finite = ga > -INFINITY && gb < INFINITY;
+            if (finite && slow < 2) {
+                const double numerator = a * gb - b * ga;
+                const double denominator = gb - ga;
+                x = numerator / denominator;
+                if (!(x > a && x < b)) x = (a + b) / 2;
+            } else {
+                x = (a + b) / 2;
+                slow = 0;
+            }
+            const double gx = margin(split, at_log2(x));
+            if (gx > 0) {
+                b = x;
+                gb = gx;
+                if (side == +1) ga = ga / 2; // Illinois: b moved twice, so shrink the stuck end's weight
+                side = +1;
+            } else {
+                a = x;
+                ga = gx;
+                if (side == -1) gb = gb / 2;
+                side = -1;
+            }
+            slow = (b - a) > width / 2 ? slow + 1 : 0;
         }
-        return std::exp2(a);
+        return det::exp2(a);
     }
 
 private:

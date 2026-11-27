@@ -26,6 +26,13 @@
 // checks the finished set and prints the whole search's summary and RESULT.
 // All three take the same search options (the fingerprint must match).
 //
+// Multi-node (build with `make hp-mpi`): --mpi runs one search across every
+// MPI rank (mpirun / srun, one rank per node), --threads workers on each, with
+// --strategy coordinator (default) or stealing (core distribution_kernel/).
+// Rank 0 prints the results. --checkpoint / --resume work as above: rank 0
+// collects a consistent state of every rank (core distributed_run.hpp) and
+// writes an ordinary checkpoint, which resumes with any number of ranks.
+//
 // Exit codes: 0 finished (a search: every candidate verified), 1 error,
 // 2 refused (usage, checkpoint mismatch or damage), 3 finished but not proven
 // (failures or unresolved candidates), 4 interrupted with a checkpoint written,
@@ -41,6 +48,10 @@
 #include "core/parallelism_kernel/split.hpp"
 #include "core/distribution_kernel/partition.hpp"
 #include "core/distribution_kernel/shards.hpp"
+#ifdef HP_MPI
+#include "core/distribution_kernel/distributed_run.hpp"
+#include "core/mpi_kernel/mpi_transport.hpp"
+#endif
 
 #include <chrono>
 #include <cctype>
@@ -50,10 +61,12 @@
 #include <filesystem>
 #include <algorithm>
 #include <iostream>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
 #include <type_traits>
+#include <cstring>
 #include <unistd.h>
 
 #ifndef HP_COMMIT
@@ -115,7 +128,8 @@ void usage() {
                  "          [--checkpoint FILE] [--checkpoint-interval SECONDS] [--resume FILE] [--resume-any-commit]\n"
                  "          [--mode parallel|single|split-test] [--split-interval I] [--progress SECONDS]\n"
                  "       hp <search options> --make-shards DIR --shards K [--shard-tasks N]\n"
-                 "       hp <search options> --merge-shards DIR\n";
+                 "       hp <search options> --merge-shards DIR\n"
+                 "       mpirun hp_mpi <search options> --mpi [--strategy coordinator|stealing] [--checkpoint FILE] [--resume FILE]\n";
 }
 
 void print_core(const dfscore::CoreCounters& core) {
@@ -186,6 +200,8 @@ struct Settings {
     std::size_t shard_count = 0;   // --shards K
     std::size_t shard_tasks = 0;   // --shard-tasks N (default 32 K)
     std::string merge_shards_dir;  // --merge-shards DIR
+    bool mpi = false;              // --mpi (hp_mpi builds only)
+    std::string strategy = "coordinator"; // --strategy
 };
 
 // Everything that determines the results (not threads, mode or intervals)
@@ -314,26 +330,14 @@ int merge_shards_command(const Settings& s) {
     return finished_status(merged->problem, s.config.omega);
 }
 
-/*
- * Runs the search (dry run or full) and prints the summary. Returns the exit code.
- */
-template <class Counters, class MakeEmit>
-int run(const Settings& s, const hp::HpPolicy& policy, const dfscore::PrimeSource& source, MakeEmit make_emit,
-        std::chrono::steady_clock::time_point start) {
-    if (s.mode == "split-test") {
-        dfscore::CoreCounters core;
-        Counters problem;
-        auto emit = make_emit(problem);
-        dfscore::run_split_test(policy, source, emit, core, s.split_interval, false);
-        print_problem(problem);
-        print_core(core);
-        std::printf("seconds                   %.2f\n",
-                    std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
-        return OK;
-    }
+constexpr int CONTINUE = -1;
 
-    // The starting point: a fresh run, or a checkpoint
-    dfscore::Checkpoint<Counters> begin;
+/*
+ * The starting point of a run: a fresh search (the root task), or the checkpoint
+ * --resume names, if its fingerprint matches. CONTINUE, or the exit code.
+ */
+template <class Counters>
+int load_begin(const Settings& s, const hp::HpPolicy& policy, dfscore::Checkpoint<Counters>& begin) {
     begin.format = CHECKPOINT_FORMAT;
     begin.fingerprint = fingerprint_of(s);
     if (!s.resume_path.empty()) {
@@ -374,6 +378,29 @@ int run(const Settings& s, const hp::HpPolicy& policy, const dfscore::PrimeSourc
     } else {
         begin.tasks = {dfscore::DfsStack<hp::HpPolicy>::root_task(policy)};
     }
+    return CONTINUE;
+}
+
+/*
+ * Runs the search (dry run or full) and prints the summary. Returns the exit code.
+ */
+template <class Counters, class MakeEmit>
+int run(const Settings& s, const hp::HpPolicy& policy, const dfscore::PrimeSource& source, MakeEmit make_emit,
+        std::chrono::steady_clock::time_point start) {
+    if (s.mode == "split-test") {
+        dfscore::CoreCounters core;
+        Counters problem;
+        auto emit = make_emit(problem);
+        dfscore::run_split_test(policy, source, emit, core, s.split_interval, false);
+        print_problem(problem);
+        print_core(core);
+        std::printf("seconds                   %.2f\n",
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
+        return OK;
+    }
+
+    dfscore::Checkpoint<Counters> begin;
+    if (const int code = load_begin(s, policy, begin); code != CONTINUE) return code;
     if (!s.checkpoint_path.empty()) std::printf("checkpoint: %s every %.0f s\n", s.checkpoint_path.c_str(), s.checkpoint_seconds);
     std::fflush(stdout);
 
@@ -421,10 +448,127 @@ int run(const Settings& s, const hp::HpPolicy& policy, const dfscore::PrimeSourc
     return finished_status(result.problem, s.config.omega);
 }
 
+#ifdef HP_MPI
+/*
+ * --mpi: one search across every MPI rank (core distribution_kernel/ and
+ * mpi_kernel/), --threads workers per rank, --strategy coordinator|stealing.
+ * Rank 0 reads any --resume checkpoint, prints everything and returns the
+ * search's exit code; the others print only errors. An exception on any rank
+ * aborts every rank (exit code ERROR), so none is left waiting.
+ *
+ * Checkpoints: rank 0 collects the whole search's state (core
+ * distributed_run.hpp) every --checkpoint-interval seconds, on a stop signal
+ * reaching any rank (then every rank stops: exit 4), and at the end (complete),
+ * and writes it to --checkpoint as an ordinary checkpoint: it resumes with any
+ * number of ranks, or without MPI.
+ */
+template <class Counters, class MakeEmit>
+int run_mpi(const Settings& s, const hp::HpPolicy& policy, const dfscore::PrimeSource& source, MakeEmit make_emit,
+            std::chrono::steady_clock::time_point start) {
+    constexpr int ALREADY_COMPLETE = -2;
+    dfscore::MpiTransport transport;
+    const bool root = transport.rank() == 0;
+    dfscore::Checkpoint<Counters> begin;
+    int code = root ? load_begin(s, policy, begin) : CONTINUE;
+    if (root && code == CONTINUE && begin.complete) code = ALREADY_COMPLETE;
+    MPI_Bcast(&code, 1, MPI_INT, 0, MPI_COMM_WORLD); // Every rank stops if rank 0 refuses
+    if (code == ALREADY_COMPLETE) {
+        if (!root) return OK;
+        print_problem(begin.problem);
+        print_core(begin.core);
+        return finished_status(begin.problem, s.config.omega);
+    }
+    if (code != CONTINUE) return code;
+    if (root) {
+        if (!s.checkpoint_path.empty()) std::printf("checkpoint: %s every %.0f s (collected across ranks)\n", s.checkpoint_path.c_str(), s.checkpoint_seconds);
+        std::fflush(stdout);
+    }
+
+    dfscore::DistributedOptions options;
+    options.scheduler.workers = s.threads;
+    options.strategy = s.strategy == "stealing" ? dfscore::StrategyKind::Stealing : dfscore::StrategyKind::Coordinator;
+    options.strategy_options.seed = 0x9e3779b97f4a7c15ULL;
+
+    dfscore::DistributedControl<Counters> control;
+    std::uint64_t written = 0;
+    if (!s.checkpoint_path.empty()) {
+        control.checkpoint_interval = std::chrono::milliseconds(static_cast<long long>(s.checkpoint_seconds * 1000));
+    }
+    control.save_final = !s.checkpoint_path.empty(); // Without a path, save only reports "not saved" (on a signal)
+    control.save = [&](const dfscore::CollectedState<Counters>& state, std::string& error) {
+        if (s.checkpoint_path.empty()) {
+            error = "no --checkpoint path";
+            return false;
+        }
+        dfscore::Checkpoint<Counters> ck;
+        ck.format = CHECKPOINT_FORMAT;
+        ck.fingerprint = begin.fingerprint;
+        ck.segments = begin.segments + 1;
+        ck.elapsed_seconds = begin.elapsed_seconds + std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        ck.complete = state.complete;
+        ck.core = state.core;
+        ck.problem = state.problem;
+        ck.tasks = state.tasks;
+        if (!dfscore::write_atomic(s.checkpoint_path, ck, error)) return false;
+        ++written;
+        return true;
+    };
+
+    dfscore::DistributedResult<Counters> result;
+    try {
+        result = dfscore::run_distributed<Counters>(policy, source, transport, root ? begin.tasks : std::vector<dfscore::Task>{},
+                                                    options, [&](unsigned, Counters& c) { return make_emit(c); },
+                                                    begin.core, begin.problem, control);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "hp: rank %d: %s\n", transport.rank(), e.what());
+        std::fflush(stderr);
+        transport.abort(ERROR);
+    }
+    transport.finish();
+    if (!root) return result.status == dfscore::RunStatus::Complete ? OK : INTERRUPTED;
+    for (const auto& w : result.warnings) std::fprintf(stderr, "hp: warning: %s\n", w.c_str());
+
+    if (result.status != dfscore::RunStatus::Complete) {
+        const bool saved = result.status == dfscore::RunStatus::Interrupted;
+        std::printf("INTERRUPTED (signal): %s\n", saved ? ("checkpoint written to " + s.checkpoint_path).c_str() : "no checkpoint written");
+        std::printf("saved so far:\n");
+        print_problem(result.problem);
+        print_core(result.core);
+        return saved ? INTERRUPTED : INTERRUPTED_UNSAVED;
+    }
+    print_problem(result.problem);
+    print_core(result.core);
+    std::printf("ranks                     %d (%u workers each, %s)\n", result.ranks, s.threads, s.strategy.c_str());
+    std::printf("tasks_moved               %llu (requests %llu, donations %llu, refusals %llu%s)\n",
+                (unsigned long long)result.strategy.tasks_received, (unsigned long long)result.strategy.requests,
+                (unsigned long long)result.strategy.donations, (unsigned long long)result.strategy.refusals,
+                s.strategy == "stealing" ? (", token rounds " + std::to_string(result.strategy.token_rounds)).c_str() : "");
+    if (written > 0) {
+        std::printf("checkpoints_written       %llu (%llu tasks caught in transit)\n", (unsigned long long)written,
+                    (unsigned long long)result.late_tasks);
+    }
+    std::printf("seconds                   %.2f\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
+    return finished_status(result.problem, s.config.omega);
+}
+#endif
+
 } // namespace
 
 int main(int argc, char** argv) {
     dfscore::stop_signals::install(); // First, so an early signal is not fatal
+#ifdef HP_MPI
+    // MPI starts before anything else, and only for --mpi (hp_mpi also runs on its own)
+    std::optional<dfscore::MpiSession> mpi_session;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--mpi") == 0) {
+            mpi_session.emplace(argc, argv);
+            int rank = 0;
+            MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+            if (rank != 0 && !std::freopen("/dev/null", "w", stdout)) return ERROR; // Rank 0 alone reports
+            break;
+        }
+    }
+#endif
     Settings s;
     s.config.omega = 0;
     try {
@@ -454,6 +598,8 @@ int main(int argc, char** argv) {
             else if (arg == "--shards") s.shard_count = std::stoul(value());
             else if (arg == "--shard-tasks") s.shard_tasks = std::stoul(value());
             else if (arg == "--merge-shards") s.merge_shards_dir = value();
+            else if (arg == "--mpi") s.mpi = true;
+            else if (arg == "--strategy") s.strategy = value();
             else if (arg == "--mode") s.mode = value();
             else if (arg == "--split-interval") s.split_interval = std::stoul(value());
             else if (arg == "--progress") s.progress_seconds = std::stod(value());
@@ -472,6 +618,15 @@ int main(int argc, char** argv) {
             throw std::invalid_argument("--make-shards / --merge-shards do not take --checkpoint or --resume");
         }
         if (s.checkpoint_seconds <= 0) throw std::invalid_argument("--checkpoint-interval must be positive");
+        if (s.strategy != "coordinator" && s.strategy != "stealing") throw std::invalid_argument("bad --strategy");
+        if (s.mpi) {
+#ifndef HP_MPI
+            throw std::invalid_argument("--mpi needs the MPI build (make hp-mpi)");
+#endif
+            if (shard_command || (s.mode != "parallel" && s.mode != "single")) {
+                throw std::invalid_argument("--mpi does not take --make-shards, --merge-shards or --mode split-test");
+            }
+        }
         if (s.mode == "split-test" && (!s.checkpoint_path.empty() || !s.resume_path.empty())) {
             throw std::invalid_argument("--mode split-test does not checkpoint");
         }
@@ -501,6 +656,7 @@ int main(int argc, char** argv) {
                     (unsigned long long)c.criterion.alpha.numerator, (unsigned long long)c.criterion.alpha.denominator,
                     decimal(c.criterion.floor).c_str(), s.mode.c_str());
         if (s.mode == "parallel") std::printf(", %u threads", s.threads);
+        if (s.mpi) std::printf(" per rank, MPI, %s", s.strategy.c_str());
         if (s.mode == "split-test") std::printf(", split every %zu", s.split_interval);
         std::printf(", commit %s\n", HP_COMMIT);
         std::printf("splits: kernel %zu..%zu, large %zu..%zu; leaf bounds: %s (grid %zu)", c.window.kernel_min,
@@ -517,6 +673,21 @@ int main(int argc, char** argv) {
             return s.dry_run ? make_shards_command<hp::DryRunCounters>(s, policy, source)
                              : make_shards_command<hp::SearchCounters>(s, policy, source);
         }
+#ifdef HP_MPI
+        if (s.mpi) {
+            if (s.dry_run) {
+                return run_mpi<hp::DryRunCounters>(
+                    s, policy, source,
+                    [&](hp::DryRunCounters& counters) { return hp::DryRunEmit(policy, s.dry_options, counters); }, start);
+            }
+            const dfscore::TrialDivision trial(3, s.trial_max);
+            const hp::Verifier verifier(&trial, s.root_limit);
+            return run_mpi<hp::SearchCounters>(
+                s, policy, source,
+                [&](hp::SearchCounters& counters) { return hp::SearchEmit(policy, verifier, s.search_options, counters); },
+                start);
+        }
+#endif
         if (s.dry_run) {
             return run<hp::DryRunCounters>(
                 s, policy, source,

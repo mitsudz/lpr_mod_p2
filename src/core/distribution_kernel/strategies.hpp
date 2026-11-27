@@ -82,6 +82,8 @@ enum MessageKind : std::uint32_t {
     STATUS = 1, WORK_REQUEST, TASKS, DONATE_REQUEST, DONATION, DONATION_REFUSED, // Coordinator
     STEAL_REQUEST, STEAL_REPLY, TOKEN,                                            // Stealing
     STOP, FINAL,                                                                  // Both (FINAL: distributed_run.hpp)
+    // The driver's own (distributed_run.hpp: coordinated checkpoints); never passed to a strategy
+    PAUSE = 64, PAUSED, LATE, RESUME, EXIT, SIGNAL,
 };
 
 struct StrategyOptions {
@@ -112,6 +114,12 @@ public:
     virtual void step() = 0;
     // STOP has arrived (or been decided here): the search is over everywhere
     virtual bool stopped() const = 0;
+    // Rank 0: STOP has been sent or decided (it may not have arrived yet). The
+    // driver starts no checkpoint collection after this, since ranks that have
+    // stopped would not answer it.
+    virtual bool stop_decided() const { return stopped(); }
+    // Tasks this strategy holds outside the node's scheduler (e.g. a pool), for checkpoints
+    virtual std::vector<Task> held_tasks() const { return {}; }
     virtual const StrategyStats& stats() const = 0;
 };
 
@@ -218,6 +226,8 @@ public:
     }
 
     bool stopped() const override { return stopped_; }
+    bool stop_decided() const override { return stopped_ || stop_sent_; }
+    std::vector<Task> held_tasks() const override { return {pool_.begin(), pool_.end()}; }
     const StrategyStats& stats() const override { return stats_; }
 
 private:
