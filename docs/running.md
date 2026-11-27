@@ -6,7 +6,7 @@ How to run α = 0.661 for ω = 9–16 with `scripts/submit.sh` and `scripts/slur
 
 1. **Commit everything.** The job runs an exported copy of a commit (`git archive`), and the commit is compiled into the binary and into every checkpoint's fingerprint. A checkpoint is only resumed by the same commit, unless `--resume-any-commit` is given.
 2. **Check locally:** `make test` (and once with GCC: `make BUILD=build/gcc CXX=g++-15 test`, because GCC's libstdc++ is stricter than clang's about `unsigned __int128`) (all programs pass), `make test-hp-checkpoint` (interrupt/resume chains of the real binary), `make core-standalone`.
-3. **On the login node:** get that commit into a clone (fetch / pull yourself; the scripts never pull or push). `scripts/slurm/hp.slurm` defaults to 28 CPUs, 4 h, and the cluster's default partition and account, which works on Friday. Override any of these after `--` (below). sbatch rejects placeholder values in `#SBATCH` lines even when they are overridden, so the job file has none.
+3. **On the login node:** get that commit into a clone (fetch / pull yourself; the scripts never pull or push). `scripts/slurm/hp.slurm` defaults to partition `general` (1-day limit), 28 CPUs and 4 h. Friday's default partition, `debug`, has a 1 h limit. Override any of these after `--` (below). sbatch rejects placeholder values in `#SBATCH` lines even when they are overridden, so the job file has none.
 
 ## 1. A first, short job
 
@@ -72,15 +72,31 @@ Those values come from the local dry runs. The candidate set and the DFS do not 
 | 15 | 1,831,081 | 3,705,697 | `0xe38ac82e3a31c039` |
 | 16 | 13,980 | 18,395 | `0x0917552bf9ec94fb` |
 
-Already verified:
-- **locally** (search, 8 threads): ω = 9, 14, 15 and 16, with largest h(p) of 283, 381, 291 and 137;
-- **on Friday**, job 1497273 (26/11/26, node biol-0-0, Xeon Gold 6226R, 28 CPUs, g++ with `-march=native`, `make test` passed on the node): ω = 13. All three values match the table, 207,612,508 primes, largest h(p) 366, 0 unresolved, 0 failures, in 270 s. Output: `scratch/friday_runs/hp_test_20261126_205629/`.
+### Results: α = 0.661 is complete (26/11/26)
 
-In every case h = g for every prime.
+Every ω = 9–16 has been searched. Each run printed `RESULT: every candidate verified`, matched its expected supports, candidates and checksum exactly, and had 0 unresolved and 0 failures. Every Friday job first ran `make test` on its node (all 9 programs passed) and built with g++ and `-march=native`.
 
-**Friday throughput.** Per thread it is about the same as the M2 laptop: ω = 13 took 7,400 thread-seconds against about 6,600 estimated from the laptop. So on 28 CPUs expect roughly 30 min for ω = 10, 50 min for ω = 11 and 15 min for ω = 12.
+| ω | Where | Job | Commit | Primes verified | Largest h(p) | Time |
+|---|---|---|---|---|---|---|
+| 9 | Friday biol-0-0, `debug`, 32 CPUs | 1497302 | `7956d4c` | 79,051,480 | 283 | 47 s |
+| 10 | Friday biol-0-0, `general`, 32 CPUs | 1497281 | `7956d4c` | 3,786,986,547 | 367 | 36 min |
+| 11 | Friday biol-0-0, `general`, 32 CPUs | 1497282 | `7956d4c` | 5,308,103,709 | 355 | 62 min |
+| 12 | Friday safs-2-0, `debug`, 32 CPUs | 1497299 | `7956d4c` | 1,464,049,152 | 358 | 21 min |
+| 13 | Friday biol-0-0, `debug`, 28 CPUs | 1497273 | test copy (`bee3ee4`, uncommitted) | 207,612,508 | 366 | 4.5 min |
+| 14 | Friday biol-0-0, `debug`, 32 CPUs | 1497303 | `7956d4c` | 16,436,194 | 381 | 33 s |
+| 15 | Friday biol-0-4, `debug`, 32 CPUs | 1497304 | `7956d4c` | 556,416 | 291 | 2 s |
+| 16 | Friday biol-0-5, `debug`, 32 CPUs | 1497305 | `7956d4c` | 2,773 | 137 | 0.1 s |
 
-Below 10¹⁶, McGown–Sorenson's computation covers every p (`papers.md`); ω ≤ 8 and ω ≥ 17 have no gap at α = 0.661 (`landscape.md`).
+- **In total, 10,862,798,779 primes were verified, with h(p) = g(p) for every one.** The largest h(p) anywhere is 381, while p^0.661 ≥ 3.8·10¹⁰ in this range.
+- **Outputs:** `scratch/friday_runs/a661_w{10,11,12}_20261126_213832_7956d4c7836f/` and `scratch/friday_runs/hp_test_20261126_205629/`. On Friday the run directories are under `~/hp_runs/`.
+- **Single commit:** every ω except 13 ran on Friday under `7956d4c`. ω = 9, 14, 15 and 16 were first run on the laptop (identical results), then rerun on Friday (jobs 1497302–1497305). ω = 13 ran from the uncommitted test copy (`bee3ee4`), which differs from `7956d4c` only in the build and job scripts and the 128-bit `countl_zero` fix. Rerunning it under `7956d4c` takes about 5 minutes if wanted.
+- **Run directories:** `scratch/friday_runs/a661_w{9,14,15,16}_20261126_235418_7956d4c7836f/` for the reruns.
+
+**Friday throughput.** Per thread it is about the same as the M2 laptop. ω = 11 processed about 9.8·10⁶ candidates per second on 32 CPUs. Friday's default partition `debug` (1 h limit) usually has the most idle CPUs and suits jobs under about 45 minutes. `general` (1 day) can queue for a 32-CPU slot, so 16–28 CPUs spread better there.
+
+**What is proven.** Together with the certified result that no other ω needs a search (`criterion.md` §7) and McGown–Sorenson's exhaustive table below 10¹⁶ (`papers.md`), this gives **h(p) < p^0.661 for every odd prime p, conditional on Chen's Theorem 1.3**, which is exactly the status of McGown–Sorenson's result (`criterion.md` §8). p = 2 is excluded: h(2) = 3.
+
+Below 10¹⁶, McGown–Sorenson's computation covers every p (`papers.md`). ω ≤ 8 and ω ≥ 17 need no search at α = 0.661, certified in `criterion.md` §7.
 
 ## Exit codes (`hp`, and the job's last line)
 

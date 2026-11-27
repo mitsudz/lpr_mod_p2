@@ -98,7 +98,7 @@ At α = 0.661, **ω = 9, 14, 15 and 16 are verified** (0 failures, 0 unresolved)
 
 ### M5. Running at scale
 
-**Status 26/11/26: ready to run** (`docs/running.md`). Done:
+**Status 26/11/26: the α = 0.661 runs are complete** (`docs/running.md`). Done:
 - **Checkpoints and controlled runs in the core** (`misc_tooling/checkpoint.hpp`, `parallelism_kernel/run_control.hpp`, `Scheduler::abandon`): periodic checkpoints, a clean stop on SIGTERM / SIGINT / SIGUSR1, resuming in any mode or thread count, and a fingerprint check including the commit.
 - **The `hp` options** `--checkpoint`, `--resume` and `--progress`.
 - **Slurm scripts** (`scripts/submit.sh`, `scripts/slurm/hp.slurm`, `scripts/slurm/build_hp.sh`): export a fixed commit, build on the node, checkpoint and requeue.
@@ -121,8 +121,45 @@ At α = 0.661, **ω = 9, 14, 15 and 16 are verified** (0 failures, 0 unresolved)
 Remaining:
 
 1. MPI (`src/core/mpi_kernel/`) only if a single node is too slow for some ω; it looks unnecessary (`running.md`: about 50 core-hours in all).
-2. Run α = 0.661 for ω = 9–16. Success means every run completes with 0 failures and 0 unresolved, and the summaries agree across thread counts and checkpoint segments.
+2. ~~Run α = 0.661 for ω = 9–16.~~ **Done 26/11/26** (`running.md`, "Results"): every ω matches its predicted counts and checksum, with 0 failures and 0 unresolved; 1.09·10¹⁰ primes verified, max h(p) = 381, h = g throughout. α = 0.661 is reproduced, **conditional on Chen's Theorem 1.3** (`criterion.md` §8), exactly as McGown–Sorenson's result is.
 3. Then α = 0.660 (the same ω range, p* up 0.1–0.75 decades). Then explore how far α can go.
+
+### M6. Distribution across nodes, as reusable core layers
+
+Decided 27/11/26. The h(p) search is a test problem here: the goal is a reusable, well-understood distribution layer that any `SearchPolicy` can plug into, including problems with much heavier nodes. Both strategies sit behind one interface, and shards come first.
+
+**Layers** (all in `src/core`, none of them problem-specific):
+1. **Partition** (`misc_tooling/partition.hpp`): cut a search into about N disjoint tasks covering it exactly once.
+   - It refines regions by halving value ranges (using the policy's monotone PruneRest, as `split_region` does), and replaces a region covering a single sibling by that sibling's children.
+   - The DFS visits it makes itself are counted, so the merged counters still equal a single run's exactly.
+2. **Static shards** (`misc_tooling/shards.hpp`): deal the tasks into K shard checkpoints (ordinary checkpoints with zero counters and a shard id in the fingerprint).
+   - Each shard is an ordinary run: `--resume shard.ckpt`, with checkpointing and requeueing as now, on any node size.
+   - `merge` checks that every shard is complete and that the set is whole, then adds the counters.
+3. **Scheduler external endpoint** (D1): hooks so that code outside a node can add tasks, ask a busy worker to donate a region (split on the worker's own thread, as for a local thief), and end the run.
+4. **Cross-node protocol** (D3), written against an abstract **Transport** (send / poll / rank / size), with two interchangeable strategies:
+   - **coordinator**: rank 0 holds a pool, nodes ask it for work, and it asks busy nodes to donate (lpr's design). Termination and checkpoints are simple because one node sees everything.
+   - **decentralised**: nodes steal from random nodes directly. Termination is detected with a token ring (Dijkstra–Safra), and checkpoints use a coordinated snapshot.
+
+   An optional policy hook `estimated_work(node, depth)` lets either strategy prefer donating large subtrees.
+5. **Transports**:
+   - `InProcessTransport`: threads plus queues, so the whole protocol is tested in one process, under TSan, with no MPI;
+   - `mpi_kernel/MpiTransport`: the only file that includes `<mpi.h>`.
+
+**Status 27/11/26:** D2, D1 and D3 + D3b are done and tested (`docs/distributed.md`, §8). Next is D4, then D5.
+
+**Milestones:**
+
+| Step | What | Gate |
+|---|---|---|
+| D2 | partition + shards + merge; `hp --make-shards / --merge-shards`; Slurm array script | merged totals equal a single run (every DFS counter and the checksum); ω = 11 sharded over Friday `smp` nodes |
+| D1 | Scheduler external endpoint | existing tests unchanged; a fake endpoint test |
+| D3 | Transport, `InProcessTransport`, coordinator strategy | toy and hp with 1–8 in-process nodes, delay stress, TSan; exact |
+| D3b | decentralised strategy (random stealing, Dijkstra–Safra termination) | the same tests, through the same interface |
+| D4 | coordinated checkpoints across nodes (both strategies) | interrupt/resume chains across node counts; exact |
+| D5 | `MpiTransport`, `hp_mpi`, Slurm script | local `mpirun`; then 2–4 Friday nodes |
+| D6 | (optional) elastic file pool: jobs join and leave | later |
+
+`docs/distributed.md` explains each protocol, its invariants and why it is correct, written for learning.
 
 ## Open questions
 

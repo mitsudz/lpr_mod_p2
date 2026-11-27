@@ -18,9 +18,12 @@
 #   HP_NATIVE     0 to build without -march=native
 #   HP_COMMIT     commit to compile into the binary (and its checkpoints)
 #   HP_TEST       1 to run `make test` with the chosen compiler first
+#   HP_BUILD_DIR  build directory (default build); the binary is $HP_BUILD_DIR/release/hp.
+#                 Array jobs sharing one run directory give each task its own.
 
 set -euo pipefail
 log() { echo "[build_hp] $*"; }
+tb=".build_test_$(basename "${HP_BUILD_DIR:-build}")" # Per build directory: array tasks build side by side
 
 native_wanted=1
 [ "${HP_NATIVE:-1}" = 0 ] && native_wanted=0
@@ -29,7 +32,7 @@ case " ${HP_CXXFLAGS:-} " in *" -march="*|*" -mcpu="*|*" -mtune="*) native_wante
 candidates=()
 if [ -n "${HP_CXX:-}" ]; then candidates=("$HP_CXX"); else candidates=(clang++ g++); fi
 
-cat > .build_test.cpp <<'EOF'
+cat > ${tb}.cpp <<'EOF'
 #include <atomic>
 #include <concepts>
 #include <span>
@@ -50,17 +53,17 @@ for cxx in "${candidates[@]}"; do
     if [ "$native_wanted" = 1 ] && echo 'int main() { return 0; }' | "$cxx" -march=native -x c++ - -o /dev/null > /dev/null 2>&1; then
         flags="-march=native $flags"
     fi
-    if ! "$cxx" -std=c++20 -O2 $flags .build_test.cpp -pthread -o .build_test > .build_test.log 2>&1 || ! ./.build_test; then
-        log "$cxx cannot build C++20 here: $(tail -1 .build_test.log)"
+    if ! "$cxx" -std=c++20 -O2 $flags ${tb}.cpp -pthread -o ${tb} > ${tb}.log 2>&1 || ! ./${tb}; then
+        log "$cxx cannot build C++20 here: $(tail -1 ${tb}.log)"
         continue
     fi
     log "using $cxx ${flags:+with $flags}; commit ${HP_COMMIT:-from git}"
     if [ "${HP_TEST:-0}" = 1 ]; then
-        make test CXX="$cxx" CXXFLAGS="-O2 -g $flags" || { log "tests failed with $cxx"; continue; }
+        make BUILD="${HP_BUILD_DIR:-build}" test CXX="$cxx" CXXFLAGS="-O2 -g $flags" || { log "tests failed with $cxx"; continue; }
     fi
-    if make hp CXX="$cxx" EXTRA_CXXFLAGS="$flags" ${HP_COMMIT:+HP_COMMIT=$HP_COMMIT}; then
-        log "built build/release/hp"
-        rm -f .build_test .build_test.cpp .build_test.log
+    if make BUILD="${HP_BUILD_DIR:-build}" hp CXX="$cxx" EXTRA_CXXFLAGS="$flags" ${HP_COMMIT:+HP_COMMIT=$HP_COMMIT}; then
+        log "built ${HP_BUILD_DIR:-build}/release/hp"
+        rm -f ${tb} ${tb}.cpp ${tb}.log
         exit 0
     fi
     log "building hp with $cxx failed; trying the next compiler"

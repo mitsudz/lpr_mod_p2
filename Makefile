@@ -18,10 +18,10 @@ LDFLAGS  += -pthread
 INCLUDES := -Isrc -Itests/core
 
 BUILD    := build
-TESTS    := test_primes test_dyadic test_modified_sieve test_dfs test_scheduler test_checkpoint
-HP_TESTS := test_criterion test_policy test_verify
+TESTS    := test_primes test_dyadic test_modified_sieve test_dfs test_scheduler test_checkpoint test_partition test_endpoint test_distributed
+HP_TESTS := test_criterion test_policy test_verify test_hp_distributed
 ALL_TESTS := $(TESTS) $(HP_TESTS)
-THREADED := test_dfs test_scheduler test_checkpoint
+THREADED := test_dfs test_scheduler test_checkpoint test_endpoint test_distributed
 CORE_HEADERS := $(shell find src/core -name '*.hpp')
 HP_HEADERS := $(shell find src/hp -name '*.hpp')
 TEST_HEADERS := $(wildcard tests/core/*.hpp) $(wildcard tests/hp/*.inc)

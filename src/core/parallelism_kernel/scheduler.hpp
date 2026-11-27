@@ -31,8 +31,19 @@
  * against the live frames), and resume() lets the workers continue, or
  * abandon() ends the run there (after the tasks are saved, e.g. on a signal).
  *
- * Extension point (not implemented yet): an external endpoint for MPI, as in
- * lpr, would be one more thief id that adds tasks and requests donations.
+ * External endpoint (SchedulerOptions::external_endpoint; for moving work
+ * between nodes, distribution_kernel/): one non-worker thread may
+ *  - add_task(task): a region arriving from elsewhere becomes a pending task
+ *    (verified by replay first; counted in active_ before it is visible);
+ *  - request_donation() / collect_donation(task) / withdraw_donation_request():
+ *    ask one busy worker, through the same request slot and mailbox a local
+ *    thief uses (the endpoint is thief id `workers`), to split off a region; the
+ *    split is split_region on the victim's own thread. A collected donation
+ *    leaves this node: active_ is decremented then;
+ *  - no_more_tasks(): from then on the run ends when this node is empty.
+ * Until then, idle workers keep waiting (and refusing steal requests) even when
+ * active_ is 0, because work may still arrive. The protocol that decides when
+ * the whole distributed search is over lives outside the scheduler.
  *
  * Ported from lpr src/work_stealing.hpp; design and invariants in lpr
  * docs/work_stealing.md.
@@ -68,6 +79,10 @@ struct SchedulerOptions {
     std::size_t max_split_depth = UNBOUNDED;      // Never split regions whose base depth exceeds this
     std::chrono::milliseconds publish_interval{1000}; // How often workers publish statistics
     unsigned max_backoff_us = 1000;               // Longest sleep between failed steal attempts
+    // Work may arrive from outside this node (add_task, request_donation): the run
+    // then ends only once no_more_tasks() has been called and the node is empty,
+    // not as soon as it runs out of work (see "External endpoint" below)
+    bool external_endpoint = false;
 };
 
 /*
@@ -99,8 +114,8 @@ public:
         if (!tasks_disjoint(pending_, &why)) {
             throw std::invalid_argument("tasks overlap: " + why);
         }
-        workers_.reserve(options_.workers);
-        for (unsigned i = 0; i < options_.workers; ++i) {
+        workers_.reserve(options_.workers + 1);
+        for (unsigned i = 0; i < options_.workers + (options_.external_endpoint ? 1 : 0); ++i) { // + the endpoint's mailbox
             workers_.push_back(std::make_unique<Worker>());
         }
         active_.store(static_cast<unsigned>(pending_.size()));
@@ -167,6 +182,82 @@ public:
 
     bool abandoned() const { return abandoned_.load(std::memory_order_relaxed); }
 
+    // ---- External endpoint (options.external_endpoint; one non-worker thread) ----
+
+    // A region from elsewhere, verified by replay. False (with a reason) if it does not restore.
+    bool add_task(Task task, std::string* error) {
+        require_endpoint();
+        Stack check(policy_, source_);
+        if (!check.restore(task, error)) return false;
+        std::lock_guard<std::mutex> lock(pending_mutex_);
+        active_.fetch_add(1); // Before it is visible, so active_ never undercounts
+        pending_.push_back(std::move(task));
+        return true;
+    }
+
+    /*
+     * Asks one worker to split off a region for the endpoint (tries every worker
+     * once, round robin). False if a request is still outstanding or no worker's
+     * slot was free. The answer comes through collect_donation.
+     */
+    bool request_donation() {
+        require_endpoint();
+        if (endpoint_victim_ >= 0) return false;
+        const int endpoint_id = static_cast<int>(options_.workers);
+        for (unsigned k = 0; k < options_.workers; ++k) {
+            const unsigned v = (next_endpoint_victim_ + k) % options_.workers;
+            int expected = -1;
+            if (workers_[v]->request.compare_exchange_strong(expected, endpoint_id, std::memory_order_acq_rel,
+                                                             std::memory_order_relaxed)) {
+                endpoint_victim_ = static_cast<int>(v);
+                next_endpoint_victim_ = v + 1;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    enum class Donation { NoRequest, Waiting, Received, Refused };
+
+    // The state of the outstanding request; on Received, `out` is the donated region (it has left this node)
+    Donation collect_donation(Task& out) {
+        require_endpoint();
+        if (endpoint_victim_ < 0) return Donation::NoRequest;
+        Worker& endpoint = *workers_[options_.workers];
+        const int state = endpoint.mailbox_state.load(std::memory_order_acquire);
+        if (state == EMPTY) return Donation::Waiting;
+        endpoint.mailbox_state.store(EMPTY, std::memory_order_relaxed);
+        endpoint_victim_ = -1;
+        if (state == REFUSED) return Donation::Refused;
+        out = endpoint.mailbox.task();
+        active_.fetch_sub(1); // The region now belongs to whoever receives it
+        return Donation::Received;
+    }
+
+    // Takes back an unanswered request. False if the victim has already taken it (it will answer).
+    bool withdraw_donation_request() {
+        require_endpoint();
+        if (endpoint_victim_ < 0) return true;
+        int mine = static_cast<int>(options_.workers);
+        if (workers_[static_cast<unsigned>(endpoint_victim_)]->request.compare_exchange_strong(
+                mine, -1, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+            endpoint_victim_ = -1;
+            return true;
+        }
+        return false;
+    }
+
+    // No more tasks will be added: the run ends when this node is empty
+    void no_more_tasks() {
+        require_endpoint();
+        closed_.store(true, std::memory_order_release);
+    }
+
+    unsigned pending_tasks() {
+        std::lock_guard<std::mutex> lock(pending_mutex_);
+        return static_cast<unsigned>(pending_.size());
+    }
+
     /*
      * While paused: every region that still exists, as Tasks. Each is checked by
      * replaying it (DfsStack::restore) and comparing with the live frames; their
@@ -210,6 +301,17 @@ public:
                 }
                 out.push_back(std::move(task));
             }
+        }
+        if (options_.external_endpoint && workers_[options_.workers]->mailbox_state.load(std::memory_order_acquire) == FILLED) {
+            // A donation for the endpoint, not yet collected: still this node's
+            const Worker& endpoint = *workers_[options_.workers];
+            Task task = endpoint.mailbox.task();
+            std::string why;
+            if (!replay.restore(task, &why) || !replay.same_frames(endpoint.mailbox)) {
+                error = "endpoint mailbox region does not replay: " + why;
+                return false;
+            }
+            out.push_back(std::move(task));
         }
         {
             std::lock_guard<std::mutex> pending_lock(pending_mutex_);
@@ -255,6 +357,18 @@ private:
     // Pausing: guarded by pause_mutex_, except the flag, which workers poll without the lock
     std::atomic<bool> pause_requested_{false};
     std::atomic<bool> abandoned_{false}; // Set while paused; workers then exit (abandon())
+    std::atomic<bool> closed_{false};    // External endpoint: no_more_tasks() was called
+    int endpoint_victim_ = -1;           // Endpoint thread only: the worker asked to donate, or -1
+    unsigned next_endpoint_victim_ = 0;  // Endpoint thread only: round robin
+
+    void require_endpoint() const {
+        if (!options_.external_endpoint) throw std::logic_error("scheduler: no external endpoint (SchedulerOptions)");
+    }
+
+    // The node may stop when it holds nothing: always without an endpoint, else once closed
+    bool may_stop_when_empty() const {
+        return !options_.external_endpoint || closed_.load(std::memory_order_acquire);
+    }
     std::mutex pause_mutex_;
     std::condition_variable pause_cv_;
     unsigned parked_ = 0;
@@ -423,9 +537,15 @@ private:
                 return finish(true); // active_ already counts it
             }
             if (active_.load() == 0) {
-                return finish(false);
+                if (may_stop_when_empty()) return finish(false);
+                back_off(failures++, local); // Work may still arrive from outside
+                continue;
             }
             if (options_.workers == 1) {
+                if (options_.external_endpoint) { // The region may be a donation awaiting collection
+                    back_off(failures++, local);
+                    continue;
+                }
                 // The only worker holds nothing and no task is pending, so no region can
                 // exist. Stopping here would silently skip work: abort instead.
                 std::cerr << "Fatal: " << active_.load() << " regions exist but none can be found" << std::endl;
@@ -449,7 +569,7 @@ private:
                     if (abandoned()) return finish(false);
                 }
                 answer(self, nullptr, local);
-                if (active_.load() == 0) {
+                if (active_.load() == 0 && may_stop_when_empty()) {
                     int mine = static_cast<int>(id);
                     if (victim.request.compare_exchange_strong(mine, -1, std::memory_order_acq_rel,
                                                                std::memory_order_relaxed)) {

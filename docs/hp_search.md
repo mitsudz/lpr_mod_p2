@@ -146,6 +146,8 @@ Without `--dry-run`, `SearchEmit` (`src/hp/search.hpp`) enumerates the candidate
 
 All four have 0 failures and 0 unresolved, and h(p) = g(p) for every prime.
 
+**The rest of α = 0.661** (ω = 10–13) ran on Friday and is verified; the results are in `running.md`, "Results".
+
 **Throughput** is about 1.9 µs per candidate per thread for p < 2⁶³ (ω = 9, one limb) and about 3.4 µs above (ω = 14, two limbs). ω = 10–12, where p < 2⁶³, hold 97% of the candidates, so the remaining α = 0.661 work (ω = 10–13, about 7.3·10¹⁰ candidates) is about 40 core-hours: roughly 5–6 h on this laptop.
 
 **Speed-ups since (M5)**, mostly ported from lpr:

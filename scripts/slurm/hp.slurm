@@ -6,8 +6,8 @@
 #
 #   sbatch --export=ALL,HP_ARGS="--omega 10 --alpha 0.661" scripts/slurm/hp.slurm
 #
-# The defaults below (28 CPUs, the cluster's default partition and account, 4 h)
-# work on Friday; override them with sbatch options, e.g.
+# The defaults below (partition general, 28 CPUs, 4 h) suit Friday, whose
+# default partition (debug) has a 1 h limit; override them with sbatch options, e.g.
 # scripts/submit.sh ... -- --cpus-per-task=48 --time=08:00:00 --partition=... --account=...
 # (sbatch rejects unparseable #SBATCH values even when overridden, so no placeholders here).
 #
@@ -27,6 +27,7 @@
 # with a checkpoint, 5 interrupted without one.
 
 #SBATCH --job-name=hp
+#SBATCH --partition=general
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=28

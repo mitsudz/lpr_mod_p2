@@ -19,6 +19,13 @@
 // differs (the fingerprint), including the build commit unless
 // --resume-any-commit.
 //
+// Static shards (core distribution_kernel/): --make-shards DIR --shards K cuts
+// the search into about --shard-tasks tasks (default 32 K) and writes K shard
+// checkpoints DIR/shard_NNNN.ckpt; each runs as an ordinary job with
+// `--resume DIR/shard_i.ckpt --checkpoint DIR/shard_i.ckpt`; --merge-shards DIR
+// checks the finished set and prints the whole search's summary and RESULT.
+// All three take the same search options (the fingerprint must match).
+//
 // Exit codes: 0 finished (a search: every candidate verified), 1 error,
 // 2 refused (usage, checkpoint mismatch or damage), 3 finished but not proven
 // (failures or unresolved candidates), 4 interrupted with a checkpoint written,
@@ -32,12 +39,16 @@
 #include "core/misc_tooling/checkpoint.hpp"
 #include "core/parallelism_kernel/run_control.hpp"
 #include "core/parallelism_kernel/split.hpp"
+#include "core/distribution_kernel/partition.hpp"
+#include "core/distribution_kernel/shards.hpp"
 
 #include <chrono>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <algorithm>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -102,7 +113,9 @@ void usage() {
                  "          [--count-candidates] [--exact-leaf-bounds] [--leaf-grid G]\n"
                  "          [--kernel-max K] [--large-max L] [--trial-max P] [--root-limit G]\n"
                  "          [--checkpoint FILE] [--checkpoint-interval SECONDS] [--resume FILE] [--resume-any-commit]\n"
-                 "          [--mode parallel|single|split-test] [--split-interval I] [--progress SECONDS]\n";
+                 "          [--mode parallel|single|split-test] [--split-interval I] [--progress SECONDS]\n"
+                 "       hp <search options> --make-shards DIR --shards K [--shard-tasks N]\n"
+                 "       hp <search options> --merge-shards DIR\n";
 }
 
 void print_core(const dfscore::CoreCounters& core) {
@@ -169,6 +182,10 @@ struct Settings {
     double checkpoint_seconds = 600;
     std::string resume_path;
     bool resume_any_commit = false;
+    std::string make_shards_dir;   // --make-shards DIR
+    std::size_t shard_count = 0;   // --shards K
+    std::size_t shard_tasks = 0;   // --shard-tasks N (default 32 K)
+    std::string merge_shards_dir;  // --merge-shards DIR
 };
 
 // Everything that determines the results (not threads, mode or intervals)
@@ -191,6 +208,110 @@ dfscore::Fingerprint fingerprint_of(const Settings& s) {
         f.set("root_limit", std::to_string(s.root_limit));
     }
     return f;
+}
+
+// The RESULT line (searches only) and the exit code of a finished search
+template <class Counters>
+int finished_status(const Counters& problem, std::size_t omega) {
+    if constexpr (std::is_same_v<Counters, hp::SearchCounters>) {
+        if (problem.failures != 0 || problem.unresolved != 0) {
+            std::printf("RESULT: NOT PROVEN (%llu failures, %llu unresolved)\n", (unsigned long long)problem.failures,
+                        (unsigned long long)problem.unresolved);
+            return NOT_PROVEN;
+        }
+        std::printf("RESULT: every candidate verified: h(p) < p^alpha for every p with omega(p - 1) = %zu above the floor\n",
+                    omega);
+    }
+    return OK;
+}
+
+std::string shard_path(const std::string& dir, std::size_t i) {
+    char name[32];
+    std::snprintf(name, sizeof name, "shard_%04zu.ckpt", i);
+    return dir + "/" + name;
+}
+
+/*
+ * --make-shards: partition the search into about shard_tasks tasks and write K
+ * shard checkpoints (core distribution_kernel/shards.hpp). Each is then run as
+ * `hp ... --resume DIR/shard_i.ckpt --checkpoint DIR/shard_i.ckpt`.
+ */
+template <class Counters>
+int make_shards_command(const Settings& s, const hp::HpPolicy& policy, const dfscore::PrimeSource& source) {
+    const std::string& dir = s.make_shards_dir;
+    std::filesystem::create_directories(dir);
+    if (std::filesystem::exists(shard_path(dir, 0))) {
+        std::cerr << "hp: '" << dir << "' already holds shards\n";
+        return REFUSED;
+    }
+    const std::size_t target = s.shard_tasks ? s.shard_tasks : 32 * s.shard_count;
+    const auto t0 = std::chrono::steady_clock::now();
+    const dfscore::Partition part = dfscore::partition(policy, source, target);
+    dfscore::Checkpoint<Counters> prototype;
+    prototype.format = CHECKPOINT_FORMAT;
+    prototype.fingerprint = fingerprint_of(s);
+    const auto shards = dfscore::make_shards(part, s.shard_count, prototype);
+    std::size_t smallest = SIZE_MAX, largest = 0;
+    for (std::size_t i = 0; i < shards.size(); ++i) {
+        std::string error;
+        if (!dfscore::write_atomic(shard_path(dir, i), shards[i], error)) {
+            std::cerr << "hp: " << error << "\n";
+            return ERROR;
+        }
+        smallest = std::min(smallest, shards[i].tasks.size());
+        largest = std::max(largest, shards[i].tasks.size());
+    }
+    std::printf("shards: %zu tasks (partition visited %llu nodes, %.2f s) dealt into %zu shards of %zu..%zu tasks\n",
+                part.tasks.size(), (unsigned long long)part.counters.nodes_visited,
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), shards.size(), smallest,
+                largest);
+    std::printf("shard set %s in %s/shard_*.ckpt\n", shards[0].fingerprint.find(dfscore::SHARD_SET_KEY)->c_str(), dir.c_str());
+    return OK;
+}
+
+/*
+ * --merge-shards: load every DIR/shard_*.ckpt, check the set is complete and
+ * consistent, add the statistics, and report the whole search.
+ */
+template <class Counters>
+int merge_shards_command(const Settings& s) {
+    const std::string& dir = s.merge_shards_dir;
+    std::vector<std::string> paths;
+    for (const auto& entry : std::filesystem::directory_iterator(dir)) {
+        const std::string name = entry.path().filename().string();
+        if (name.rfind("shard_", 0) == 0 && name.size() > 5 && name.substr(name.size() - 5) == ".ckpt") paths.push_back(entry.path().string());
+    }
+    std::sort(paths.begin(), paths.end());
+    std::vector<dfscore::Checkpoint<Counters>> shards;
+    for (const auto& path : paths) {
+        dfscore::Checkpoint<Counters> ck;
+        ck.format = CHECKPOINT_FORMAT;
+        std::string error;
+        if (!dfscore::load(path, ck, error)) {
+            std::cerr << "hp: " << error << "\n";
+            return REFUSED;
+        }
+        shards.push_back(std::move(ck));
+    }
+    std::string error;
+    const auto merged = dfscore::merge_shards(shards, error);
+    if (!merged) {
+        std::cerr << "hp: cannot merge '" << dir << "': " << error << "\n";
+        return REFUSED;
+    }
+    std::vector<std::string> ignored;
+    if (s.resume_any_commit) ignored.push_back("commit");
+    const auto differences = dfscore::fingerprint_differences(merged->fingerprint, fingerprint_of(s), ignored);
+    if (!differences.empty()) {
+        std::cerr << "hp: the shards in '" << dir << "' are of a different search:\n";
+        for (const auto& d : differences) std::cerr << "  " << d << "\n";
+        return REFUSED;
+    }
+    std::printf("merged %zu shards (%llu runs in all, %.0f s of run time summed over shards)\n", shards.size(),
+                (unsigned long long)merged->segments, merged->elapsed_seconds);
+    print_problem(merged->problem);
+    print_core(merged->core);
+    return finished_status(merged->problem, s.config.omega);
 }
 
 /*
@@ -223,7 +344,7 @@ int run(const Settings& s, const hp::HpPolicy& policy, const dfscore::PrimeSourc
             std::cerr << "hp: cannot resume: " << error << "\n";
             return REFUSED;
         }
-        std::vector<std::string> ignored;
+        std::vector<std::string> ignored = {dfscore::SHARD_KEY, dfscore::SHARD_SET_KEY}; // A shard: kept below
         if (s.resume_any_commit) ignored.push_back("commit");
         const auto differences = dfscore::fingerprint_differences(saved.fingerprint, begin.fingerprint, ignored);
         if (!differences.empty()) {
@@ -238,7 +359,12 @@ int run(const Settings& s, const hp::HpPolicy& policy, const dfscore::PrimeSourc
         if (const std::string* commit = saved.fingerprint.find("commit"); commit && *commit != HP_COMMIT) {
             std::printf("warning: resuming a checkpoint written by commit %s (this build: %s)\n", commit->c_str(), HP_COMMIT);
         }
-        saved.fingerprint = begin.fingerprint; // Carry this build's commit forward
+        // Carry this build's commit forward, and a shard's identity
+        for (const char* key : {dfscore::SHARD_KEY, dfscore::SHARD_SET_KEY}) {
+            if (const std::string* v = saved.fingerprint.find(key)) begin.fingerprint.set(key, *v);
+        }
+        if (const std::string* shard = saved.fingerprint.find(dfscore::SHARD_KEY)) std::printf("shard %s\n", shard->c_str());
+        saved.fingerprint = begin.fingerprint;
         begin = std::move(saved);
         std::printf("resumed from: %s (run %llu; %zu tasks; %llu supports and %llu candidates already done; %.0f s "
                     "in earlier runs)%s\n",
@@ -292,16 +418,7 @@ int run(const Settings& s, const hp::HpPolicy& policy, const dfscore::PrimeSourc
         std::printf("seconds_all_runs          %.2f (%llu runs)\n", result.elapsed_seconds, (unsigned long long)result.segments);
     }
 
-    if constexpr (std::is_same_v<Counters, hp::SearchCounters>) {
-        if (result.problem.failures != 0 || result.problem.unresolved != 0) {
-            std::printf("RESULT: NOT PROVEN (%llu failures, %llu unresolved)\n", (unsigned long long)result.problem.failures,
-                        (unsigned long long)result.problem.unresolved);
-            return NOT_PROVEN;
-        }
-        std::printf("RESULT: every candidate verified: h(p) < p^alpha for every p with omega(p - 1) = %zu above the floor\n",
-                    s.config.omega);
-    }
-    return OK;
+    return finished_status(result.problem, s.config.omega);
 }
 
 } // namespace
@@ -333,6 +450,10 @@ int main(int argc, char** argv) {
             else if (arg == "--checkpoint-interval") s.checkpoint_seconds = std::stod(value());
             else if (arg == "--resume") s.resume_path = value();
             else if (arg == "--resume-any-commit") s.resume_any_commit = true;
+            else if (arg == "--make-shards") s.make_shards_dir = value();
+            else if (arg == "--shards") s.shard_count = std::stoul(value());
+            else if (arg == "--shard-tasks") s.shard_tasks = std::stoul(value());
+            else if (arg == "--merge-shards") s.merge_shards_dir = value();
             else if (arg == "--mode") s.mode = value();
             else if (arg == "--split-interval") s.split_interval = std::stoul(value());
             else if (arg == "--progress") s.progress_seconds = std::stod(value());
@@ -344,6 +465,12 @@ int main(int argc, char** argv) {
         if (s.mode.empty()) s.mode = s.threads > 1 ? "parallel" : "single";
         if (s.mode != "parallel" && s.mode != "single" && s.mode != "split-test") throw std::invalid_argument("bad --mode");
         if (s.trial_max < 3) throw std::invalid_argument("--trial-max must be at least 3");
+        const bool shard_command = !s.make_shards_dir.empty() || !s.merge_shards_dir.empty();
+        if (!s.make_shards_dir.empty() && !s.merge_shards_dir.empty()) throw std::invalid_argument("--make-shards or --merge-shards, not both");
+        if (!s.make_shards_dir.empty() && s.shard_count == 0) throw std::invalid_argument("--make-shards needs --shards K");
+        if (shard_command && (!s.checkpoint_path.empty() || !s.resume_path.empty())) {
+            throw std::invalid_argument("--make-shards / --merge-shards do not take --checkpoint or --resume");
+        }
         if (s.checkpoint_seconds <= 0) throw std::invalid_argument("--checkpoint-interval must be positive");
         if (s.mode == "split-test" && (!s.checkpoint_path.empty() || !s.resume_path.empty())) {
             throw std::invalid_argument("--mode split-test does not checkpoint");
@@ -363,6 +490,9 @@ int main(int argc, char** argv) {
     }
 
     try {
+        if (!s.merge_shards_dir.empty()) {
+            return s.dry_run ? merge_shards_command<hp::DryRunCounters>(s) : merge_shards_command<hp::SearchCounters>(s);
+        }
         const auto start = std::chrono::steady_clock::now();
         dfscore::PrimeSource source;
         const hp::HpPolicy policy(s.config, source);
@@ -383,6 +513,10 @@ int main(int argc, char** argv) {
                     std::log10(hp::to_double(root_bound)));
         std::fflush(stdout);
 
+        if (!s.make_shards_dir.empty()) {
+            return s.dry_run ? make_shards_command<hp::DryRunCounters>(s, policy, source)
+                             : make_shards_command<hp::SearchCounters>(s, policy, source);
+        }
         if (s.dry_run) {
             return run<hp::DryRunCounters>(
                 s, policy, source,

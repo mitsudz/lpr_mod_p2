@@ -4,7 +4,8 @@ Project notes. Start with `plan.md` (what we are doing and in what order); the r
 
 | File | Contents |
 |---|---|
-| [`plan.md`](plan.md) | **Plan of record**: decisions taken, milestones (M1–M4 done; M5 ready to run), open questions. |
+| [`plan.md`](plan.md) | **Plan of record**: decisions taken, milestones (M1–M4 done; M5: α = 0.661 verified on Friday, conditional on Chen's Theorem 1.3), open questions. |
+| [`distributed.md`](distributed.md) | **Distribution across nodes**: partition, static shards, the scheduler's external endpoint, transports, and the coordinator and work-stealing protocols (with why they're correct). |
 | [`running.md`](running.md) | **How to run on the cluster (Friday)**: submitting, resources, checkpoints and requeueing, exit codes, and the exact expected counts and checksums per ω. |
 | [`hp_search.md`](hp_search.md) | The h(p) search policy (`src/hp/policy.hpp`), the dry run and the `hp` binary: what a node stores, why it is sound, tests, measured support and candidate counts. |
 | [`core.md`](core.md) | The reusable search library in `src/core`: layout, how to write a policy, how to run a search, soundness rules, test invariants. |
