@@ -110,3 +110,83 @@ Everything here relies on Theorem 1.3, N₂(H) ≤ √5 π H p^(−1/4), as do M
 5. **Effect if the repaired form were the right one.** It is much larger: at p = 10¹⁷, α = 0.65 it is about 11% of the main term, against 0.08%. At α = 0.661 with plain weights it would leave ω = 7–17 open, up to about 10^21.8 (`papers/h_p_prime_sieve_modifications.md`).
 
 **What this means.** Our α = 0.661 computation, like McGown–Sorenson's, is a proof only *conditional on Theorem 1.3*. To make it unconditional we need a correct explicit bound for #{n ≤ H : n^(p−1) ≡ 1 (mod p²)}, either from the literature on Fermat quotients or proved here, and then the search with that N₂, which the criterion code can take as an option. Heuristically N₂(H) ≈ H/p ≪ 1, so the true count is tiny and only the proof is missing.
+
+### 8a. What the literature and a computation say (28/11/26)
+
+**Chen's proof in known terms.** By step 2, N₂ ≤ √I₀, with I₀ = #{(x, y) ∈ [1, H]² : q(x) = q(y)} and q the Fermat quotient. That is Shparlinski's W_p(H) (`papers/markdown/Shparlinski_fermat_quot.txt`, proof of Theorem 12). Shparlinski bounds it by N(p², G, H), the number of solutions of u·x ≡ y (mod p²) with |x|, |y| ≤ H, where G is the subgroup of order p − 1 (the p-th powers). Bourgain–Konyagin–Shparlinski (IMRN 2008, Theorem 1; `papers/markdown/shparlinski_discrete_log_fixed_points.txt`) give, with ν = 2, m = p² and #G = p − 1:
+
+```
+N(p², G, H) ≤ H p^(1/12 + o(1)) + H² p^(−1/2 + o(1)),   so   N₂ ≤ H p^(−1/4 + o(1)) at H = p^0.66.
+```
+
+So Theorem 1.3 is an explicit form of BKS at ν = 2, and Chen's J-count is that lattice count. But BKS lose p^(o(1)) in one place only: the product-set lemma for Farey fractions (their Lemma 2 / Corollary 3), #(A·A) ≥ exp(−9 log Q / log log Q)·(#A)². At Q ≈ p^0.66 with p = 10⁹ to 10³⁰ that factor is e^(−60) to e^(−130). Made explicit as written, their proof gives a useless constant. The other steps (the dyadic split by the size of each u's shortest solution, and the counting in Lemma 4(ii)) are explicit.
+
+Other results:
+- Shparlinski ("On vanishing Fermat quotients", Theorem 6): N₂ ≪ H p^(−1/3 + o(1)) at α = 0.66. This is better than Chen's exponent but not explicit.
+- Bourgain–Ford–Konyagin–Shparlinski: N₂ ≪ H/p only for H ≥ p^(1.84), with o(1) terms.
+- Heath-Brown's Theorem 2: Burgess for the order-p characters mod p² saves only about p^(−0.01) at H = p^0.66.
+
+**Computation** (`scratch/chen_n2/`: `chen_n2.cpp`, exact counts; `results.csv`). This covers 28 primes from 10³ to 3·10⁷, including the Wieferich primes 1093 and 3511, at α = 0.5, 0.55, 0.6, 0.661 and 0.7. E = Σ_λ I_λ² was checked by brute force on small primes.
+
+| Quantity | Observed |
+|---|---|
+| N₂ | 1 for every prime but the Wieferich ones (6–8 there) |
+| I₀ / (H + H²/p) | 0.96–1.02; 2.3–2.8 for the Wieferich primes (q(2) = 0 makes n and 2n collide) |
+| E·p/H⁴ (≥ 1 trivially) | at α = 0.661: 4.1 at p = 1093, falling to 1.05 at 3·10⁷; at α = 0.5: about 11 |
+| E / (Chen's 25π⁴H⁴/p) | at most 0.0095 |
+
+So every inequality in Chen's chain holds numerically with a factor of at least 100 to spare. The failure is in the proof, not the statement.
+
+## 9. A proved N₂ bound (elementary, 28/11/26)
+
+**Lemma.** For a prime p and 1 ≤ H < p:
+
+```
+I₀ := #{(x, y) ∈ [1, H]² : x^(p−1) ≡ y^(p−1) (mod p²)}  ≤  H (2√p + 1),
+so   N₂(H) ≤ √I₀ ≤ √((2√p + 1) H).
+```
+
+**Proof.**
+1. x^(p−1) ≡ y^(p−1) (mod p²) says exactly that u ≡ x y⁻¹ (mod p²) lies in G = {w : w^(p−1) ≡ 1}. G is the subgroup of order p − 1 of the cyclic group (Z/p²)*. (H < p, so x and y are units.) Hence I₀ = Σ_{u ∈ G} S_u, where S_u = #{(x, y) ∈ [1, H]² : x ≡ u y (mod p²)}.
+2. **Collinearity.** Two solutions (x₁, y₁) and (x₂, y₂) for the same u have x₁y₂ − x₂y₁ ≡ u y₁y₂ − u y₂y₁ ≡ 0 (mod p²), and |x₁y₂ − x₂y₁| < H² < p². So x₁y₂ = x₂y₁. Hence if S_u > 0, every solution is k·(x₀, y₀) for the primitive solution (x₀, y₀), and S_u = ⌊H/m_u⌋ with m_u = max(x₀, y₀). Distinct u have distinct (x₀, y₀), since u ≡ x₀ y₀⁻¹.
+3. **Counting.** So I₀ = Σ ⌊H/m⌋ over a set of at most p − 1 primitive pairs (x₀, y₀) ∈ [1, H]², with m = max(x₀, y₀).
+   - The number of pairs with max m is at most c(m) := 2m − 1.
+   - H/m is decreasing in m, so the sum is at most the greedy one: fill c(1), c(2), … in order. Since c(1) + ⋯ + c(M) = M², take M = ⌈√(p − 1)⌉. Then
+
+   ```
+   I₀ ≤ Σ_{m=1}^{M} (2m − 1) H/m ≤ H(2M − 1) ≤ H(2√p + 1).
+   ```
+
+   - Finally N₂ = #{n ≤ H : q(n) = 0} = c₀, the size of one class of the q-histogram, and I₀ = Σ_v c_v² ≥ c₀². ∎
+
+**In the criterion.**
+- `CriterionConfig::n2 = N2Bound::Elementary`, or `hp --n2 elementary`, replaces c₂ p^(−1/4) by θ(p) = √((2√p + 1)/(p^α − 1)), which bounds N₂/H because H ≥ p^α − 1.
+- θ is decreasing in p, since α > ½, so §3's monotonicity argument is unchanged.
+- **Certified:** √p ≤ (isqrt(p·2^(2k)) + 1)/2^k, log₂(p^α − 1) ≥ α log₂ p − 3p^(−α) as before, and θ = 2^((log₂(2√p + 1) − log₂(p^α − 1))/2) through `dfscore::exp2`, which is new in `dyadic.hpp`: range reduction to 2^k·e^z, a 30-term series in interval arithmetic, and an explicit tail.
+- **Tested:**
+  - `test_dyadic` checks exp2 against 90-digit references, powers of two and round trips.
+  - `test_criterion` checks 13 elementary cases against `scratch/criterion_reference.py`, matching to within 10⁻¹¹ relative at p ≥ 10¹⁶, and checks screening agreement.
+  - `chen_n2 --structure` checks the lemma's ingredients directly for p ≤ 10⁵ and α = 0.5–0.9: one collinear class per u, Σ ⌊H/m_u⌋ = I₀, and the bound.
+
+**Strength.** At α = 0.661, N₂/H ≤ θ ≈ √2 p^(−0.0805): 0.27 at p = 10⁹, 0.035 at 10²⁰, 1.3·10⁻⁸ at 10¹⁰⁰. Chen's claimed 5π p^(−1/4) is 0.088, 1.6·10⁻⁴ and 1.6·10⁻²⁴ there. The lemma's worst case, every u ∈ G having a short solution, is far from the truth. At α = 0.661 only 1–27 of the p − 1 values of u have any solution in the box for p ≤ 10⁵, and I₀ ≈ H. Bounding the number of u with short solutions (BKS's #V) is what a better explicit bound needs.
+
+**Which ω need a search with only proved bounds** (`scratch/omega_closure.py ALPHA 120 elementary`; outputs `scratch/omega_closure_a66{1,0}_elementary.txt`):
+- **α = 0.661:** ω = 7–17, against 9–16 with Chen. The tail from Ω = 72 is unchanged.
+- **α = 0.660:** ω = 7–17 (Chen: 9–17), Ω = 74.
+
+Certified thresholds for the minimal supports (`tests/hp/criterion_reference.inc`) rise from 10^16.7 to 10^18.4 at ω = 9, for example, and reach 10^21.7 at ω = 16.
+
+**Cost of an unconditional α = 0.661** (elementary dry runs, `hp --n2 elementary --dry-run --count-candidates`, M2 laptop, 8 threads, 30-minute cap; outputs in `scratch/dry_runs/elementary/`). Verification is costed at 2 µs per candidate per thread below 2⁶³ and 3.5 µs above, as in `running.md` §3.
+
+| ω | candidates, elementary | Chen | ratio | dry run | verification (core-hours) |
+|---|---|---|---|---|---|
+| 7 | 2.45·10¹⁰ (complete) | none needed | — | 593 s | 14 |
+| 8 | ≥ 1.35·10¹¹ (capped at 25 min, still growing) | none needed | — | > 25 min | ≥ 75, plausibly 100–300 |
+| 9–12 | not run; ×40–90 of Chen gives 2·10¹⁰ – 3·10¹² each | 5·10⁸ – 3.6·10¹⁰ | — | — | 10–1800 each |
+| 13 | ≥ 1.65·10¹⁰ (capped, growing linearly) | 1.4·10⁹ | ≥ 12 | > 25 min | ≥ 60 |
+| 14 | 4.59·10⁹ | 1.1·10⁸ | 42 | 1384 s | 4.5 |
+| 15 | 1.60·10⁸ | 3.7·10⁶ | 43 | 138 s | 0.2 |
+| 16 | 1.66·10⁶ | 1.8·10⁴ | 90 | 4.3 s | — |
+| 17 | 1,677 | none needed | — | 0.1 s | — |
+
+Total, extrapolated: roughly 2,000–4,000 core-hours, dominated by ω = 10 and 11, against about 50 with Chen. The DFS itself is also far dearer (ω = 14: 3 core-hours against 0.07). This is feasible on Friday as a campaign of many jobs. The ω = 8–13 figures are lower bounds or extrapolations until their dry runs finish.

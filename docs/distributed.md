@@ -175,6 +175,18 @@ Every rank behaves alike. A node short of work sends `STEAL_REQUEST` to a random
 
 `tests/mpi/checkpoint_chain_mpi.sh` does the same with the real `hp_mpi` under `mpirun`. It interrupts with SIGUSR1 and resumes with a random number of ranks, a random strategy, or plain `hp`.
 
+## 8a. Balance reports
+
+Rank 0's `DistributedResult::per_rank` has one `RankReport` per rank:
+- `run_ns`: the rank's run time, from its start to the end of the search;
+- `starved_ns`: the time with no work on the rank at all (every worker idle, nothing pending), sampled once per driver loop outside collections;
+- `core`: its counters for this run, so `core.worker_idle_ns` (summed over its workers, including the wait at the end) and `core.nodes_visited` (its share of the work);
+- `strategy`: its requests, refusals, donations and tasks received.
+
+`hp_mpi` prints these as a table, plus `worker_utilisation`: busy worker time over workers × run time, over all ranks. They depend on timing, so they're not part of the summary compared between runs. `test_distributed` checks the reports add up to the merged totals.
+
+These replace the planned `estimated_work` hook. Dynamic balancing already corrects for small donations: an idle rank asks again, and `split_region` gives away half the remaining range at the shallowest depth, usually the largest piece. The one imbalance seen (ω = 11: one shard 50 minutes, most under 7) was in static shards. If a multi-node run shows low utilisation, the table shows whether the cause is round trips (many requests and refusals) or uneven pieces.
+
 ## 9. Tests so far
 
 | Test | What it checks |
@@ -191,6 +203,6 @@ Every rank behaves alike. A node short of work sends `STEAL_REQUEST` to a random
 ## 10. Next
 
 - **Friday:** ω = 11 with `hp_mpi` on 4 `smp` nodes, both strategies, compared bit for bit with the single-node run (`scripts/slurm/hp_mpi.slurm`).
-- **An optional `estimated_work` hook on the policy,** so both strategies, and shard dealing, can prefer to move large subtrees.
+- **Judge the balance from the Friday run's per-rank table** (§8a) before changing how work is donated.
 
 Note on local timing: the Open MPI in `/usr/local` on the development Mac is an x86-64 build, so `hp_mpi` there runs under Rosetta, about 3.6× slower than the native `hp`. Local MPI runs check correctness only.

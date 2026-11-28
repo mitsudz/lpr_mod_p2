@@ -99,6 +99,15 @@ struct DistributedControl {
     std::chrono::milliseconds pause_timeout{120000};  // How long a rank waits for its workers to stop
 };
 
+// One rank's share of a run, for judging the balance (DistributedResult::per_rank)
+struct RankReport {
+    unsigned workers = 0;
+    std::uint64_t run_ns = 0;      // This rank's run, from start to the end of the search
+    std::uint64_t starved_ns = 0;  // Time with no work on the rank at all (every worker idle, nothing pending)
+    CoreCounters core;             // Its counters in this run (worker_idle_ns: summed over its workers)
+    StrategyStats strategy;
+};
+
 template <CounterSet Problem>
 struct DistributedResult {
     CoreCounters core;       // Rank 0: the whole search; other ranks: their share
@@ -109,6 +118,7 @@ struct DistributedResult {
     std::uint64_t collections = 0;   // Rank 0: states saved (including the final one)
     std::uint64_t late_tasks = 0;    // Rank 0: tasks caught in transit at collections' cuts
     std::vector<std::string> warnings;
+    std::vector<RankReport> per_rank; // Rank 0, finished runs: every rank's share, by rank
 };
 
 namespace distributed_detail {
@@ -161,6 +171,7 @@ private:
 };
 
 inline constexpr std::size_t STRATEGY_STAT_FIELDS = 5;
+inline constexpr std::size_t RANK_FIELDS = 3; // workers, run_ns, starved_ns, after the strategy statistics
 
 inline void append(std::vector<std::uint64_t>& v, const StrategyStats& s) {
     v.insert(v.end(), {s.requests, s.tasks_received, s.donations, s.refusals, s.token_rounds});
@@ -193,6 +204,16 @@ void merge_values(const std::vector<std::uint64_t>& values, std::size_t from, Co
     }
     core.merge(c);
     problem.merge(p);
+}
+
+// The core counters alone of one rank's statistics (checked by merge_values)
+template <CounterSet Problem>
+CoreCounters core_part(const std::vector<std::uint64_t>& values) {
+    std::vector<std::uint64_t> counters(values.begin(), values.begin() + static_cast<std::ptrdiff_t>(counter_fields<Problem>()));
+    CoreCounters c;
+    Problem p;
+    decode_counters(counters, c, p);
+    return c;
 }
 
 } // namespace distributed_detail
@@ -253,6 +274,11 @@ DistributedResult<Problem> run_distributed(const P& policy, const PrimeSource& s
     auto next_collection = clock::now() + control.checkpoint_interval;
 
     std::vector<std::pair<int, Message>> finals; // FINALs that arrive early (rank 0)
+
+    // Balance: time with no work at all on this rank (sampled once per loop, outside collections)
+    const auto run_started = clock::now();
+    auto last_sample = run_started;
+    std::uint64_t starved_ns = 0;
 
     auto pause_here = [&]() {
         while (true) {
@@ -421,6 +447,11 @@ DistributedResult<Problem> run_distributed(const P& policy, const PrimeSource& s
             }
             collection_step();
             std::this_thread::sleep_for(options.poll_interval);
+            const auto now = clock::now();
+            if (!paused && node.active_regions() == 0) {
+                starved_ns += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now - last_sample).count());
+            }
+            last_sample = now;
         }
     } catch (...) {
         if (paused) scheduler->abandon();
@@ -446,6 +477,9 @@ DistributedResult<Problem> run_distributed(const P& policy, const PrimeSource& s
         Message final_message{FINAL};
         final_message.values = encode_counters(result.core, result.problem);
         distributed_detail::append(final_message.values, result.strategy);
+        const auto run_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(clock::now() - run_started).count();
+        final_message.values.insert(final_message.values.end(),
+                                    {std::uint64_t{scheduler_options.workers}, static_cast<std::uint64_t>(run_ns), starved_ns});
         net.send(0, final_message);
     }
     if (!root) return result;
@@ -466,12 +500,21 @@ DistributedResult<Problem> run_distributed(const P& policy, const PrimeSource& s
     merged.collections = result.collections;
     merged.late_tasks = result.late_tasks;
     merged.warnings = result.warnings;
+    merged.per_rank.resize(static_cast<std::size_t>(n));
+    const std::size_t at = distributed_detail::counter_fields<Problem>();
     for (const auto& [from, m] : finals) {
-        if (m.values.size() != distributed_detail::counter_fields<Problem>() + distributed_detail::STRATEGY_STAT_FIELDS) {
+        if (m.values.size() != at + distributed_detail::STRATEGY_STAT_FIELDS + distributed_detail::RANK_FIELDS) {
             throw std::runtime_error("distributed: bad FINAL from rank " + std::to_string(from));
         }
         distributed_detail::merge_values(m.values, 0, merged.core, merged.problem, from);
-        distributed_detail::add(merged.strategy, m.values.data() + (m.values.size() - distributed_detail::STRATEGY_STAT_FIELDS));
+        RankReport& report = merged.per_rank[static_cast<std::size_t>(from)];
+        report.core = distributed_detail::core_part<Problem>(m.values);
+        distributed_detail::add(report.strategy, m.values.data() + at);
+        distributed_detail::add(merged.strategy, m.values.data() + at);
+        const std::uint64_t* rank_fields = m.values.data() + at + distributed_detail::STRATEGY_STAT_FIELDS;
+        report.workers = static_cast<unsigned>(rank_fields[0]);
+        report.run_ns = rank_fields[1];
+        report.starved_ns = rank_fields[2];
     }
     if (collecting_enabled && control.save_final) {
         CollectedState<Problem> state{merged.core, merged.problem, {}, true};

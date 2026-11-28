@@ -27,6 +27,7 @@ struct Case {
     const char* floor;
     const char* high;
     const char* last_uncovered; // Reference: largest p in [floor, high] where (BP-h) fails
+    int n2 = 0;                 // 0: Chen's N2 bound, 1: the elementary one
 };
 
 const std::vector<Case> CASES = {
@@ -79,7 +80,8 @@ int main() {
     bool sound = true, tight = true, guided_sound = true, guided_tight = true;
     double certified_seconds = 0, guided_seconds = 0;
     for (const Case& c : CASES) {
-        const hp::CriterionConfig config{hp::Alpha{c.alpha_numerator, c.alpha_denominator}, parse(c.floor)};
+        const hp::CriterionConfig config{hp::Alpha{c.alpha_numerator, c.alpha_denominator}, parse(c.floor),
+                                         c.n2 ? hp::N2Bound::Elementary : hp::N2Bound::Chen};
         const hp::CertifiedCriterion certified(config);
         const hp::ScreeningCriterion screening(config);
         const SplitShape shape{c.kernel, c.large};
@@ -103,8 +105,8 @@ int main() {
         const double excess = reference >= low ? ratio(result - reference, reference) : ratio(result - reference, low);
         if (excess > 1e-5) tight = false;
         if (guided < result || ratio(guided - result, result + 1) > 1e-8) guided_tight = false;
-        std::printf("  w=%2zu (%zu,%zu) alpha=%llu/%llu: reference %.9e, certified %.9e (+%.1e), guided %.9e\n",
-                    c.support.size(), c.kernel, c.large, (unsigned long long)c.alpha_numerator,
+        std::printf("  %s w=%2zu (%zu,%zu) alpha=%llu/%llu: reference %.9e, certified %.9e (+%.1e), guided %.9e\n",
+                    c.n2 ? "elem" : "chen", c.support.size(), c.kernel, c.large, (unsigned long long)c.alpha_numerator,
                     (unsigned long long)c.alpha_denominator, hp::to_double(reference), hp::to_double(result), excess,
                     hp::to_double(guided));
     }
@@ -120,11 +122,12 @@ int main() {
         std::mt19937_64 rng(3);
         bool agrees = true;
         const std::vector<std::uint64_t> support = {2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37};
-        const hp::CriterionConfig config{hp::Alpha{661, 1000}, UInt128{10000000000000000ULL}};
+        double holds_seconds = 0;
+        int calls = 0, held = 0;
+        for (const hp::N2Bound n2 : {hp::N2Bound::Chen, hp::N2Bound::Elementary}) {
+        const hp::CriterionConfig config{hp::Alpha{661, 1000}, UInt128{10000000000000000ULL}, n2};
         const hp::CertifiedCriterion certified(config);
         const hp::ScreeningCriterion screening(config);
-        double holds_seconds = 0;
-        int calls = 0;
         for (std::size_t k = 0; k <= 4; ++k) {
             for (std::size_t l = 0; l <= 2; ++l) {
                 const auto exact = SplitEvaluator<Dyadic>(support).evaluate({k, l});
@@ -139,10 +142,13 @@ int main() {
                     holds_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
                     ++calls;
                     if ((m > 1e-9 && !h) || (m < -1e-9 && h)) agrees = false;
+                    held += h;
                 }
             }
         }
+        }
         CHECK(agrees);
+        CHECK(held > 0);
         std::printf("  one certified test: %.1f us\n", 1e6 * holds_seconds / calls);
     }
     return check::report("test_criterion");

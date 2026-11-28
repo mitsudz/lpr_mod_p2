@@ -140,12 +140,12 @@ Decided 27/11/26. The h(p) search is a test problem here: the goal is a reusable
    - **coordinator**: rank 0 holds a pool, nodes ask it for work, and it asks busy nodes to donate (lpr's design). Termination and checkpoints are simple because one node sees everything.
    - **decentralised**: nodes steal from random nodes directly. Termination is detected with a token ring (Dijkstra–Safra), and checkpoints use a coordinated snapshot.
 
-   An optional policy hook `estimated_work(node, depth)` lets either strategy prefer donating large subtrees.
+   (An `estimated_work` hook was planned and dropped, 28/11/26: an idle rank simply asks again, and splits give away half the remaining range at the shallowest depth, usually the largest piece. The one imbalance seen, on ω = 11, was in static shards. Per-rank idle counters measure whether anything is left to fix.)
 5. **Transports**:
    - `InProcessTransport`: threads plus queues, so the whole protocol is tested in one process, under TSan, with no MPI;
    - `mpi_kernel/MpiTransport`: the only file that includes `<mpi.h>`.
 
-**Status 27/11/26:** D1–D5 are done and tested locally (`docs/distributed.md`): coordinated checkpoints (D4), `MpiTransport`, `hp_mpi` and `scripts/slurm/hp_mpi.slurm` (D5). Screening is now deterministic across machines (`core/arithmetic_kernel/det_math.hpp`, `-ffp-contract=off`; timed: no slowdown, ω = 14 dry run 3% faster). Next: the 4-node ω = 11 check on Friday, then the `estimated_work` hook, then α = 0.660.
+**Status 27/11/26:** D1–D5 are done and tested locally (`docs/distributed.md`): coordinated checkpoints (D4), `MpiTransport`, `hp_mpi` and `scripts/slurm/hp_mpi.slurm` (D5). Screening is now deterministic across machines (`core/arithmetic_kernel/det_math.hpp`, `-ffp-contract=off`; timed: no slowdown, ω = 14 dry run 3% faster). 28/11/26: per-rank balance reports (`DistributedResult::per_rank`, printed by `hp_mpi`) in place of the `estimated_work` hook. Next: the 4-node ω = 11 check on Friday, then α = 0.660.
 
 **Milestones:**
 

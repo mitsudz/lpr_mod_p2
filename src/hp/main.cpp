@@ -122,7 +122,7 @@ hp::UInt128 parse_integer(const std::string& text) {
 }
 
 void usage() {
-    std::cerr << "usage: hp --omega N [--alpha 0.661] [--floor 1e16] [--threads T] [--dry-run]\n"
+    std::cerr << "usage: hp --omega N [--alpha 0.661] [--floor 1e16] [--n2 chen|elementary] [--threads T] [--dry-run]\n"
                  "          [--count-candidates] [--exact-leaf-bounds] [--leaf-grid G]\n"
                  "          [--kernel-max K] [--large-max L] [--trial-max P] [--root-limit G]\n"
                  "          [--checkpoint FILE] [--checkpoint-interval SECONDS] [--resume FILE] [--resume-any-commit]\n"
@@ -213,6 +213,7 @@ dfscore::Fingerprint fingerprint_of(const Settings& s) {
     f.set("omega", std::to_string(c.omega));
     f.set("alpha", std::to_string(c.criterion.alpha.numerator) + "/" + std::to_string(c.criterion.alpha.denominator));
     f.set("floor", decimal(c.criterion.floor));
+    f.set("n2", hp::n2_bound_name(c.criterion.n2));
     f.set("kernel_range", std::to_string(c.window.kernel_min) + ".." + std::to_string(c.window.kernel_max));
     f.set("large_range", std::to_string(c.window.large_min) + ".." + std::to_string(c.window.large_max));
     f.set("leaf_grid", std::to_string(c.leaf_grid));
@@ -543,6 +544,27 @@ int run_mpi(const Settings& s, const hp::HpPolicy& policy, const dfscore::PrimeS
                 (unsigned long long)result.strategy.tasks_received, (unsigned long long)result.strategy.requests,
                 (unsigned long long)result.strategy.donations, (unsigned long long)result.strategy.refusals,
                 s.strategy == "stealing" ? (", token rounds " + std::to_string(result.strategy.token_rounds)).c_str() : "");
+    // Balance: how each rank spent this run (timing-dependent, so not part of the summary)
+    {
+        double capacity = 0, busy = 0;
+        std::uint64_t visited = 0;
+        for (const auto& r : result.per_rank) visited += r.core.nodes_visited;
+        std::printf("per rank:  rank  seconds  starved%%  worker_idle%%  nodes%%  tasks_in  donated  requests  refused\n");
+        for (std::size_t k = 0; k < result.per_rank.size(); ++k) {
+            const auto& r = result.per_rank[k];
+            const double run = double(r.run_ns), worker_time = run * r.workers;
+            capacity += worker_time;
+            busy += worker_time - double(r.core.worker_idle_ns);
+            std::printf("           %4zu  %7.2f  %8.1f  %12.1f  %6.1f  %8llu  %7llu  %8llu  %7llu\n", k, run * 1e-9,
+                        run > 0 ? 100 * r.starved_ns / run : 0.0,
+                        worker_time > 0 ? 100 * double(r.core.worker_idle_ns) / worker_time : 0.0,
+                        visited ? 100.0 * double(r.core.nodes_visited) / double(visited) : 0.0,
+                        (unsigned long long)r.strategy.tasks_received, (unsigned long long)r.strategy.donations,
+                        (unsigned long long)r.strategy.requests, (unsigned long long)r.strategy.refusals);
+        }
+        std::printf("worker_utilisation        %.1f%% (busy worker time / workers x run time, over all ranks)\n",
+                    capacity > 0 ? 100 * busy / capacity : 0.0);
+    }
     if (written > 0) {
         std::printf("checkpoints_written       %llu (%llu tasks caught in transit)\n", (unsigned long long)written,
                     (unsigned long long)result.late_tasks);
@@ -581,6 +603,7 @@ int main(int argc, char** argv) {
             if (arg == "--omega") s.config.omega = std::stoul(value());
             else if (arg == "--alpha") s.config.criterion.alpha = hp::Alpha::parse(value());
             else if (arg == "--floor") s.config.criterion.floor = parse_integer(value());
+            else if (arg == "--n2") s.config.criterion.n2 = hp::parse_n2_bound(value());
             else if (arg == "--threads") s.threads = static_cast<unsigned>(std::stoul(value()));
             else if (arg == "--dry-run") s.dry_run = true;
             else if (arg == "--count-candidates") s.dry_options.count_candidates = true;
@@ -652,9 +675,10 @@ int main(int argc, char** argv) {
         dfscore::PrimeSource source;
         const hp::HpPolicy policy(s.config, source);
         const auto& c = s.config;
-        std::printf("hp %s: omega %zu, alpha %llu/%llu, floor %s, mode %s", s.dry_run ? "dry run" : "search", c.omega,
-                    (unsigned long long)c.criterion.alpha.numerator, (unsigned long long)c.criterion.alpha.denominator,
-                    decimal(c.criterion.floor).c_str(), s.mode.c_str());
+        std::printf("hp %s: omega %zu, alpha %llu/%llu, floor %s, N2 bound %s, mode %s", s.dry_run ? "dry run" : "search",
+                    c.omega, (unsigned long long)c.criterion.alpha.numerator,
+                    (unsigned long long)c.criterion.alpha.denominator, decimal(c.criterion.floor).c_str(),
+                    hp::n2_bound_name(c.criterion.n2), s.mode.c_str());
         if (s.mode == "parallel") std::printf(", %u threads", s.threads);
         if (s.mpi) std::printf(" per rank, MPI, %s", s.strategy.c_str());
         if (s.mode == "split-test") std::printf(", split every %zu", s.split_interval);

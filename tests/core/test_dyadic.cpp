@@ -166,6 +166,52 @@ int main() {
         CHECK(integer_root(~uint128{0}, 2) == (uint128{1} << 64) - 1);
     }
 
+    // exp2 against 90-digit references (floor(2^(v / 2^64) * 2^64), scratch/dyadic_reference.py style),
+    // exact powers of two, and exp2(log2 n) containing n
+    {
+        struct Reference {
+            const char* v;
+            const char* floor_exp2_times_2_64;
+        };
+        const Reference references[] = {
+            {"-6148914691236517206", "14641190473997345813"},
+            {"-12345678901234567890", "11599845603273998113"},
+            {"23058430092136939520", "43873998602179356093"},
+            {"-129127208516954515633", "144115188070507514"},
+            {"7905747460161236406", "24827476402245459400"},
+            {"1", "18446744073709551616"},
+        };
+        bool references_ok = true;
+        for (const auto& r : references) {
+            const int128 v = r.v[0] == '-' ? -i128(r.v + 1) : i128(r.v);
+            const Dyadic e = exp2(Dyadic::from_raw(v, v));
+            const int128 truth_floor = i128(r.floor_exp2_times_2_64); // truth in [floor, floor + 1)
+            if (!(e.raw_lower() <= truth_floor && e.raw_upper() > truth_floor && e.width_ulps() <= 64)) references_ok = false;
+        }
+        CHECK(references_ok);
+        bool powers = true;
+        for (int k = -70; k <= 60; ++k) {
+            const Dyadic e = exp2(Dyadic::from_raw(int128(k) * (int128(1) << 64), int128(k) * (int128(1) << 64)));
+            const int128 exact = k >= -64 ? (int128(1) << (64 + k)) : 0;
+            if (k >= -64 ? !e.contains_raw(exact) : !(e.raw_lower() == 0 && e.raw_upper() <= 1)) powers = false;
+        }
+        CHECK(powers);
+        bool round_trip = true;
+        for (int trial = 0; trial < 2000; ++trial) {
+            const std::uint64_t n = 1 + rng() % (std::uint64_t{1} << (1 + rng() % 60));
+            const Dyadic e = exp2(log2_of_integer(n));
+            if (!e.contains_raw(int128(n) << 64)) round_trip = false;
+            // Negative arguments too: exp2(-log2 n) contains 1/n
+            const Dyadic inverse = exp2(-log2_of_integer(n));
+            const Dyadic reciprocal = Dyadic(1) / Dyadic(n);
+            if (inverse.raw_upper() < reciprocal.raw_lower() || inverse.raw_lower() > reciprocal.raw_upper()) round_trip = false;
+        }
+        CHECK(round_trip);
+        // An interval argument: exp2 of [-1, 1] contains [1/2, 2]
+        const Dyadic wide = exp2(Dyadic::from_raw(-(int128(1) << 64), int128(1) << 64));
+        CHECK(wide.lower_double() <= 0.5 && wide.upper_double() >= 2.0);
+    }
+
     // Errors are never silent
     {
         bool overflow_thrown = false, domain_thrown = false, log_thrown = false;

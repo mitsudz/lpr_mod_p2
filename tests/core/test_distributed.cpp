@@ -210,6 +210,20 @@ int main() {
                 const bool ok = run.rank0.core.same_search_as(reference_core) && run.rank0.problem == reference;
                 exact = exact && ok;
                 if (workers.size() > 1 && run.rank0.strategy.tasks_received > 0) moved = true;
+                // Per-rank reports: one per rank, adding up to the totals
+                {
+                    const auto& per = run.rank0.per_rank;
+                    bool sums = per.size() == workers.size();
+                    std::uint64_t visited = 0, received = 0, idle = 0;
+                    for (std::size_t k = 0; sums && k < per.size(); ++k) {
+                        visited += per[k].core.nodes_visited;
+                        received += per[k].strategy.tasks_received;
+                        idle += per[k].core.worker_idle_ns;
+                        sums = per[k].workers == workers[k] && per[k].run_ns > 0 && per[k].starved_ns <= per[k].run_ns;
+                    }
+                    CHECK(sums && visited == run.rank0.core.nodes_visited && received == run.rank0.strategy.tasks_received
+                          && idle == run.rank0.core.worker_idle_ns);
+                }
                 std::printf("  %-11s %zu ranks (workers", name, workers.size());
                 for (unsigned w : workers) std::printf(" %u", w);
                 std::printf(")%s: %s, %.2f s, %llu messages, %llu tasks moved, %llu requests, %llu refusals%s\n",

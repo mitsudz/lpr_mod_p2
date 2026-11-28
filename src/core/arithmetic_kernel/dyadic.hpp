@@ -12,6 +12,7 @@
  * Also here:
  *  - log2 of a positive integer (up to 128 bits) or of a Dyadic, computed bit
  *    by bit (normalise, square, read off a bit) with directed rounding;
+ *  - 2^x of a Dyadic (a series in interval arithmetic, with an explicit tail);
  *  - bounds for pi and ln 2;
  *  - integer k-th roots of 128-bit integers.
  *
@@ -339,6 +340,49 @@ inline Dyadic pi_bounds() {
 inline Dyadic ln2_bounds() {
     const Dyadic::int128 scaled = Dyadic::int128(12786308645202655659ULL);
     return Dyadic::from_raw(scaled, scaled + 1);
+}
+
+namespace dyadic_detail {
+
+/*
+ * 2^(v / 2^64) as an interval, for one raw point v. Write v = k 2^64 + f with
+ * 0 <= f < 2^64; then 2^v = 2^k e^z with z = (f / 2^64) ln 2 in [0, ln 2). The
+ * series sum_{n <= 30} z^n / n! is evaluated in interval arithmetic (so it is
+ * enclosed), and every omitted term is positive with sum below
+ * 2 z^31 / 31! < 2^-100, which is added to the upper end. Then the ends are
+ * scaled by 2^k, rounding outwards.
+ */
+inline Dyadic exp2_point(int128 v) {
+    const int128 k = v >> 64; // Floor (arithmetic shift)
+    const int128 f = v - (k << 64);
+    const Dyadic z = Dyadic::from_raw(f, f) * ln2_bounds();
+    Dyadic sum(1), term(1);
+    for (std::uint64_t n = 1; n <= 30; ++n) {
+        term = term * z / Dyadic(n);
+        sum = sum + term;
+    }
+    int128 lower = sum.raw_lower(), upper = sum.raw_upper() + 1; // + tail (< 2^-64)
+    if (k >= 0) {
+        if (k > 61) throw std::overflow_error("dyadic: exp2 out of range");
+        const Dyadic scale(std::uint64_t{1} << static_cast<unsigned>(k));
+        return Dyadic::from_raw(lower, upper) * scale;
+    }
+    const int128 drop = -k;
+    if (drop >= 126) return Dyadic::from_raw(0, 1);
+    const unsigned d = static_cast<unsigned>(drop);
+    const int128 mask = (int128(1) << d) - 1;
+    lower >>= d;                                     // Down (lower >= 0)
+    upper = (upper >> d) + ((upper & mask) != 0);   // Up
+    return Dyadic::from_raw(lower, upper);
+}
+
+} // namespace dyadic_detail
+
+// 2^x as an interval (2^x is increasing, so the ends of x give the ends of the result)
+inline Dyadic exp2(const Dyadic& x) {
+    const Dyadic low = dyadic_detail::exp2_point(x.raw_lower());
+    const Dyadic high = dyadic_detail::exp2_point(x.raw_upper());
+    return Dyadic::from_raw(low.raw_lower(), high.raw_upper());
 }
 
 // floor(n^(1/k)) for k >= 1

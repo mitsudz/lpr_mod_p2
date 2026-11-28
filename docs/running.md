@@ -105,6 +105,8 @@ Below 10¹⁶, McGown–Sorenson's computation covers every p (`papers.md`). ω 
 - `--strategy coordinator|stealing` (`docs/distributed.md` §6–7);
 - `--checkpoint` / `--resume`: rank 0 collects a consistent state of all ranks and writes an ordinary checkpoint, which resumes with any number of ranks, or with plain `hp`.
 
+After the summary, `hp_mpi` prints a `per rank:` table and a `worker_utilisation` line (`docs/distributed.md` §8a). The table's columns are seconds, % starved (no work at all), % worker idle, % of nodes visited, tasks in, donated, requests and refused. These depend on timing and are not part of the compared summary.
+
 On Friday: `HP_JOB=scripts/slurm/hp_mpi.slurm scripts/submit.sh -a "--omega 11 --alpha 0.661" -- --nodes=4 --cpus-per-task=16`, with `HP_MPI_MODULE` set if Open MPI comes from a module. The job starts the ranks with `srun`; set `HP_LAUNCH=mpirun` if the cluster's MPI isn't built with Slurm support.
 
 ## Exit codes (`hp`, and the job's last line)

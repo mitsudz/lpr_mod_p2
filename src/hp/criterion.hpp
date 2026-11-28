@@ -33,6 +33,14 @@
  * p covers every p' >= p: that is what last_uncovered returns, and it is sound
  * even though the rounded test itself need not be monotone.
  *
+ * The N2 term. c2 p^(-1/4) bounds N2(H)/H by Chen's Theorem 1.3, whose proof
+ * has a gap (docs/criterion.md section 8). N2Bound::Elementary uses instead the
+ * proved bound of section 9: N2(H) <= sqrt(I0) <= sqrt((2 sqrt(p) + 1) H), so
+ *   N2/H <= theta(p) := sqrt((2 sqrt(p) + 1) / (p^alpha - 1)),
+ * certified as 2^((log2(2 isqrt(p) + 3) - (alpha log2 p - 3x)) / 2) with the x
+ * below. theta is decreasing in p (alpha > 1/2), so monotonicity holds as for
+ * Chen's term.
+ *
  * ScreeningCriterion is the same formula in double (with the same bounding
  * terms), for choosing splits and for ruling prunes out quickly. It never
  * decides a prune on its own.
@@ -90,9 +98,24 @@ struct Alpha {
     }
 };
 
+// Which bound on N2(H) (the integers <= H that are p-th powers mod p^2) the criterion uses
+enum class N2Bound {
+    Chen,       // 5 pi p^(-1/4) H: Chen's Theorem 1.3 as quoted by McGown-Sorenson (proof has a gap)
+    Elementary, // sqrt((2 sqrt(p) + 1) H): proved (docs/criterion.md section 9)
+};
+
+inline const char* n2_bound_name(N2Bound b) { return b == N2Bound::Chen ? "chen" : "elementary"; }
+
+inline N2Bound parse_n2_bound(const std::string& text) {
+    if (text == "chen") return N2Bound::Chen;
+    if (text == "elementary") return N2Bound::Elementary;
+    throw std::invalid_argument("n2 bound must be chen or elementary");
+}
+
 struct CriterionConfig {
     Alpha alpha;
     UInt128 floor = UInt128{10000000000000000ULL}; // p0: every p considered satisfies p >= floor
+    N2Bound n2 = N2Bound::Chen;
 };
 
 namespace detail {
@@ -158,15 +181,30 @@ public:
         // floor(p^alpha) > sqrt(p): ensured by (alpha - 1/2) log2 p >= 1
         if (!(Dyadic(1) < (alpha_ - Dyadic::ratio(1, 2)) * log2_p)) return false;
 
-        // D - c2 p^(-1/4), with p^(-1/4) bounded above (detail::inverse_root_upper)
-        const Dyadic effective_D = split.D - c2_ * detail::inverse_root_upper(p, 4);
-        if (!effective_D.certainly_positive()) return false;
-
-        // log2 floor(p^alpha) >= alpha log2 p - 3x, with x = p^(-alpha) <= (p^(-1/8))^floor(8 alpha)
+        // log2 floor(p^alpha) >= log2(p^alpha - 1) >= alpha log2 p - 3x, with
+        // x = p^(-alpha) <= (p^(-1/8))^floor(8 alpha)
         const Dyadic eighth = detail::inverse_root_upper(p, 8);
         Dyadic x = Dyadic(1);
         for (unsigned i = 0; i < eighths_in_alpha_; ++i) x = x * eighth;
-        const Dyadic left = dfscore::log2(effective_D) + alpha_ * log2_p - Dyadic(3) * x;
+        const Dyadic log2_H = alpha_ * log2_p - Dyadic(3) * x;
+
+        // D - (bound on N2 / H), the bound rounded up
+        Dyadic n2_term;
+        if (config_.n2 == N2Bound::Chen) {
+            n2_term = c2_ * detail::inverse_root_upper(p, 4); // c2 p^(-1/4)
+        } else {
+            // sqrt(p) <= (r + 1) / 2^k with r = isqrt(p 2^(2k)), so 2 sqrt(p) + 1 <= (2 (r + 1) + 2^k) / 2^k
+            const int bits = 128 - dfscore::dyadic_detail::countl_zero_128(p);
+            const unsigned k = bits >= 126 ? 0 : std::min(62u, static_cast<unsigned>((126 - bits) / 2));
+            const UInt128 r = detail::integer_sqrt(p << (2 * k));
+            const UInt128 numerator = 2 * (r + 1) + (UInt128{1} << k);
+            const Dyadic log2_numerator = dfscore::log2_of_integer(numerator) - Dyadic(k);
+            n2_term = dfscore::exp2((log2_numerator - log2_H) / Dyadic(2));
+        }
+        const Dyadic effective_D = split.D - n2_term;
+        if (!effective_D.certainly_positive()) return false;
+
+        const Dyadic left = dfscore::log2(effective_D) + log2_H;
 
         const Dyadic ln_p = log2_p * ln2_;
         const Dyadic right = dfscore::log2(split.N) + log2_A_upper_ + log2_p / Dyadic(2) + dfscore::log2(ln_p);
@@ -206,7 +244,7 @@ private:
 // certifies the same points: runs agree bit for bit across CPUs and compilers.
 class ScreeningCriterion {
 public:
-    explicit ScreeningCriterion(const CriterionConfig& config) : alpha_(config.alpha.value()) {
+    explicit ScreeningCriterion(const CriterionConfig& config) : alpha_(config.alpha.value()), n2_(config.n2) {
         const double p0 = std::ldexp(double(config.floor >> 64), 64) + double(std::uint64_t(config.floor));
         const double root = std::sqrt(p0);
         log2_A_ = det::log2(1 / (2 * std::numbers::pi) + 0.8204 / root + 1.0285 / (root * det::log(p0)));
@@ -215,29 +253,40 @@ public:
     /*
      * The terms that depend on p alone, computed once per p (choosing a split
      * compares many shapes at one p):
-     *   margin = log2((D - pi_term) / N) + constant, with
-     *   pi_term  = 5 pi p^(-1/4),
+     *   margin = log2((D - n2_term) / N) + constant, with
+     *   n2_term  = 5 pi p^(-1/4) (Chen), or sqrt((2 sqrt(p) + 1) / (p^alpha - 1)) (elementary),
      *   constant = alpha log2 p - 3 p^(-alpha) - log2 A - (1/2) log2 p - log2(ln p).
      */
     struct AtP {
-        double pi_term;
+        double n2_term;
         double constant;
     };
     AtP at_log2(double log2_p) const {
-        const double quarter = -0.25 * log2_p;
-        const double pi_term = 5 * std::numbers::pi * det::exp2(quarter);
         const double minus_alpha = -alpha_ * log2_p;
         const double small = 3 * det::exp2(minus_alpha);
+        const double log2_H = alpha_ * log2_p - small;
+        double n2_term;
+        if (n2_ == N2Bound::Chen) {
+            const double quarter = -0.25 * log2_p;
+            n2_term = 5 * std::numbers::pi * det::exp2(quarter);
+        } else {
+            const double half = 0.5 * log2_p;
+            const double root = det::exp2(half);
+            const double twice = 2 * root;
+            const double numerator = twice + 1;
+            const double exponent = det::log2(numerator) - log2_H;
+            n2_term = det::exp2(0.5 * exponent);
+        }
         const double ln_p = log2_p * det::LN2;
-        const double constant = alpha_ * log2_p - small - log2_A_ - log2_p / 2 - det::log2(ln_p);
-        return {pi_term, constant};
+        const double constant = log2_H - log2_A_ - log2_p / 2 - det::log2(ln_p);
+        return {n2_term, constant};
     }
     AtP at(double p) const { return at_log2(det::log2(p)); }
 
-    // (D - pi_term) / N, or -inf if not positive: margin is increasing in it, so
+    // (D - n2_term) / N, or -inf if not positive: margin is increasing in it, so
     // shapes can be compared on it without logarithms
     static double ratio(const SplitValues<double>& split, const AtP& at) {
-        const double effective_D = split.D - at.pi_term;
+        const double effective_D = split.D - at.n2_term;
         if (effective_D <= 0 || split.N <= 0) return -INFINITY;
         return effective_D / split.N;
     }
@@ -297,6 +346,7 @@ public:
 
 private:
     double alpha_;
+    N2Bound n2_;
     double log2_A_;
 };
 
